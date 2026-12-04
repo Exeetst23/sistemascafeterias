@@ -21,6 +21,7 @@ export default defineConfig({
         name: 'sistemascafeterias-db',
       }),
       RESEND_API_KEY: bindings.secret(),
+      APPS_SCRIPT_MAIL_URL: bindings.secret(),
     },
   },
 })

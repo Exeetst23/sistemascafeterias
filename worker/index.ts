@@ -1096,7 +1096,7 @@ export default {
         return jsonResponse({ ok: true, alert: createdAlert, state })
       }
 
-      // POST /api/:tenantId/club/send-code (2FA por Email via Resend + Smart Fallback)
+      // POST /api/:tenantId/club/send-code (2FA por Email via Google Apps Script / Resend + Smart Fallback)
       if (
         resource === 'club' &&
         segments.length === 4 &&
@@ -1138,6 +1138,66 @@ export default {
           .bind(otpId, tenantId, normalizedEmail, cleanName, cleanWhatsapp || null, code, expiresAt, now)
           .run()
 
+        const emailHtml = buildOtpEmailHtml(tenant, cleanName, code)
+        const appsScriptUrl =
+          typeof env.APPS_SCRIPT_MAIL_URL === 'string' ? env.APPS_SCRIPT_MAIL_URL.trim() : ''
+
+        if (appsScriptUrl) {
+          try {
+            const scriptRes = await fetch(appsScriptUrl, {
+              method: 'POST',
+              redirect: 'follow',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                secret: 'BOHEMIA_2026_SECRET',
+                to: normalizedEmail,
+                subject: `Tu código de acceso · ${tenant.name}`,
+                html: emailHtml,
+                senderName: `${tenant.name} · Club`,
+              }),
+            })
+
+            let scriptPayload: { ok?: boolean; error?: string } | null = null
+            try {
+              scriptPayload = (await scriptRes.json()) as { ok?: boolean; error?: string }
+            } catch {
+              // Ignorar cuerpo no-JSON
+            }
+
+            if (scriptRes.ok && scriptPayload?.ok === true) {
+              console.log(
+                JSON.stringify({
+                  event: 'apps_script_otp_sent',
+                  tenantId,
+                })
+              )
+              return jsonResponse({
+                ok: true,
+                sent: true,
+                expiresInMinutes: OTP_EXPIRY_MINUTES,
+              })
+            }
+
+            console.log(
+              JSON.stringify({
+                event: 'apps_script_fallback',
+                status: scriptRes.status,
+                reason: String(scriptPayload?.error ?? `http_${scriptRes.status}`).slice(0, 160),
+              })
+            )
+          } catch (scriptErr) {
+            console.log(
+              JSON.stringify({
+                event: 'apps_script_fallback',
+                status: 0,
+                reason: scriptErr instanceof Error ? scriptErr.message : String(scriptErr),
+              })
+            )
+          }
+        }
+
         const resendKey = typeof env.RESEND_API_KEY === 'string' ? env.RESEND_API_KEY.trim() : ''
 
         if (resendKey) {
@@ -1152,7 +1212,7 @@ export default {
                 from: 'Bohemia Café <onboarding@resend.dev>',
                 to: [normalizedEmail],
                 subject: `Tu código de acceso a ${tenant.club.name}: ${code}`,
-                html: buildOtpEmailHtml(tenant, cleanName, code),
+                html: emailHtml,
               }),
             })
 
