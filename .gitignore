@@ -7,6 +7,7 @@ npm-debug.log*
 node_modules
 dist
 dist-ssr
+.cloudflare
 *.local
 
 # Environment
@@ -19,3 +20,9 @@ dist-ssr
 .idea
 .DS_Store
 Thumbs.db
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+!.env.example

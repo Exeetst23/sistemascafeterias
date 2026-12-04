@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview --host"
+    "preview": "vite preview --host",
+    "deploy": "cf deploy"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",
@@ -19,13 +20,15 @@
     "tailwind-merge": "^3.3.0"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.1.8",
+    "@cloudflare/vite-plugin": "^2.0.0-rc.0",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^22.15.29",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
-    "@vitejs/plugin-react": "^4.5.2",
-    "tailwindcss": "^4.1.8",
+    "@vitejs/plugin-react": "^6.3.1",
+    "cf": "^1.0.0-rc.7",
+    "tailwindcss": "^4.3.5",
     "typescript": "~5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^8.4.1"
   }
 }
