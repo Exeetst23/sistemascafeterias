@@ -16,6 +16,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react'
+import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react'
 import { TenantLogo } from '@/components/TenantLogo'
 import { AiAnalystPanel } from '@/components/admin/AiAnalystPanel'
 import { ClubCrmPanel } from '@/components/admin/ClubCrmPanel'
@@ -52,12 +53,12 @@ const TABLE_STATUS_META: Record<
   calling_waiter: {
     label: 'Llamando al mozo',
     badgeVariant: 'waiter',
-    cardClass: 'border-status-waiter bg-waiter-soft animate-pulse-amber',
+    cardClass: 'border-status-waiter bg-waiter-soft shadow-sm',
   },
   requesting_bill: {
     label: 'Pidiendo cuenta',
     badgeVariant: 'bill',
-    cardClass: 'border-status-bill bg-bill-soft animate-pulse-bill',
+    cardClass: 'border-status-bill bg-bill-soft shadow-sm',
   },
 }
 
@@ -89,8 +90,19 @@ const ORDER_STATUS_META: Record<
   },
 }
 
+const ORDER_STATUS_PRIORITY: Record<OrderStatus, number> = {
+  new: 0,
+  preparing: 1,
+  delivered: 2,
+}
+
+const TAB_SPRING = { type: 'spring' as const, stiffness: 460, damping: 34 }
+const LAYOUT_SPRING = { type: 'spring' as const, stiffness: 420, damping: 34 }
+const TAP_SPRING = { type: 'spring' as const, stiffness: 520, damping: 30 }
+
 export function AdminDashboardPage() {
   const { tenantId } = useParams()
+  const prefersReducedMotion = useReducedMotion()
   const [soundEnabled, setSoundEnabled] = useState(true)
   const [liveBanner, setLiveBanner] = useState<LiveAlert | null>(null)
   const [activeTab, setActiveTab] = useState<AdminTab>('salon')
@@ -132,10 +144,17 @@ export function AdminDashboardPage() {
   ).length
 
   const visibleOrders = useMemo(() => {
-    if (orderFilter === 'active') {
-      return state.orders.filter((o) => o.status !== 'delivered')
-    }
-    return state.orders
+    const filtered =
+      orderFilter === 'active'
+        ? state.orders.filter((o) => o.status !== 'delivered')
+        : state.orders
+
+    return [...filtered].sort((a, b) => {
+      const priorityDiff =
+        ORDER_STATUS_PRIORITY[a.status] - ORDER_STATUS_PRIORITY[b.status]
+      if (priorityDiff !== 0) return priorityDiff
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    })
   }, [state.orders, orderFilter])
 
   const handleToggleSound = () => {
@@ -157,7 +176,21 @@ export function AdminDashboardPage() {
                   {tenant.name} · Caja y Salón
                 </h1>
                 <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-free-soft text-status-free px-2.5 py-0.5 text-xs font-semibold">
-                  <span className="size-1.5 rounded-full bg-status-free" />
+                  <span className="relative inline-flex size-2 items-center justify-center">
+                    {!prefersReducedMotion && (
+                      <motion.span
+                        className="absolute inset-0 rounded-full bg-status-free"
+                        animate={{ scale: [1, 2.3], opacity: [0.6, 0] }}
+                        transition={{
+                          duration: 2,
+                          repeat: Infinity,
+                          ease: 'easeOut',
+                        }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="relative size-1.5 rounded-full bg-status-free" />
+                  </span>
                   En vivo
                 </span>
               </div>
@@ -215,69 +248,117 @@ export function AdminDashboardPage() {
 
       <main className="mx-auto max-w-[1400px] px-5 lg:px-8 py-6 space-y-6">
         {/* Banner instantáneo de alerta en tiempo real */}
-        {liveBanner && (
-          <div
-            role="alert"
-            className={cn(
-              'rounded-2xl border px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 animate-pop-in',
-              liveBanner.type === 'bill'
-                ? 'border-status-bill bg-bill-soft'
-                : liveBanner.type === 'waiter'
-                  ? 'border-status-waiter bg-waiter-soft'
-                  : 'border-primary/40 bg-primary-soft'
-            )}
-          >
-            <div className="flex items-center gap-3">
-              {liveBanner.type === 'bill' ? (
-                <Receipt className="size-5 text-status-bill shrink-0" />
-              ) : liveBanner.type === 'waiter' ? (
-                <BellRing className="size-5 text-foreground shrink-0" />
-              ) : (
-                <ChefHat className="size-5 text-primary shrink-0" />
+        <AnimatePresence mode="wait" initial={false}>
+          {liveBanner && (
+            <motion.div
+              key={liveBanner.id}
+              role="alert"
+              layout
+              initial={{ opacity: 0, y: -14, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.985, transition: { duration: 0.1 } }}
+              transition={{ type: 'spring', stiffness: 440, damping: 32 }}
+              className={cn(
+                'rounded-2xl border px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-sm',
+                liveBanner.type === 'bill'
+                  ? 'border-status-bill bg-bill-soft'
+                  : liveBanner.type === 'waiter'
+                    ? 'border-status-waiter bg-waiter-soft'
+                    : 'border-primary/40 bg-primary-soft'
               )}
-              <div>
-                <p className="text-sm font-bold text-foreground">{liveBanner.message}</p>
-                <p className="text-xs text-muted-foreground">
-                  Recibido en tiempo real a las {formatClock(liveBanner.createdAt)}
-                </p>
+            >
+              <div className="flex items-center gap-3">
+                {liveBanner.type === 'bill' ? (
+                  <motion.span
+                    animate={
+                      prefersReducedMotion
+                        ? undefined
+                        : { scale: [1, 1.14, 1], opacity: [1, 0.72, 1] }
+                    }
+                    transition={{ duration: 1.4, repeat: Infinity, ease: 'easeInOut' }}
+                    className="inline-flex shrink-0"
+                  >
+                    <Receipt className="size-5 text-status-bill" />
+                  </motion.span>
+                ) : liveBanner.type === 'waiter' ? (
+                  <motion.span
+                    animate={
+                      prefersReducedMotion
+                        ? undefined
+                        : { rotate: [0, -14, 14, -10, 10, 0] }
+                    }
+                    transition={{
+                      duration: 0.7,
+                      repeat: Infinity,
+                      repeatDelay: 1.1,
+                      ease: 'easeInOut',
+                    }}
+                    className="inline-flex shrink-0 origin-top"
+                  >
+                    <BellRing className="size-5 text-foreground" />
+                  </motion.span>
+                ) : (
+                  <ChefHat className="size-5 text-primary shrink-0" />
+                )}
+                <div>
+                  <p className="text-sm font-bold text-foreground">{liveBanner.message}</p>
+                  <p className="text-xs text-muted-foreground">
+                    Recibido en tiempo real a las {formatClock(liveBanner.createdAt)}
+                  </p>
+                </div>
               </div>
-            </div>
-            <div className="flex items-center gap-2">
-              {liveBanner.tableNumber && liveBanner.type === 'waiter' && (
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    realtimeStore.markTableAttended(tenant.id, liveBanner.tableNumber!)
-                    setLiveBanner(null)
-                  }}
-                >
-                  Marcar atendido
-                </Button>
-              )}
-              <Button variant="outline" size="sm" onClick={() => setLiveBanner(null)}>
-                Entendido
-              </Button>
-            </div>
-          </div>
-        )}
+              <div className="flex items-center gap-2">
+                {liveBanner.tableNumber && liveBanner.type === 'waiter' && (
+                  <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        realtimeStore.markTableAttended(tenant.id, liveBanner.tableNumber!)
+                        setLiveBanner(null)
+                      }}
+                    >
+                      Marcar atendido
+                    </Button>
+                  </motion.div>
+                )}
+                <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+                  <Button variant="outline" size="sm" onClick={() => setLiveBanner(null)}>
+                    Entendido
+                  </Button>
+                </motion.div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* KPIs del turno */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-4" aria-label="Resumen operativo">
           <Card className="p-4 space-y-1">
             <p className="text-xs font-medium text-muted-foreground">Mesas activas</p>
-            <div className="flex items-baseline justify-between">
+            <div className="flex items-baseline justify-between gap-2">
               <p className="text-2xl font-bold tabular-nums text-foreground">
                 {activeTablesCount} / {tenant.tableCount}
               </p>
-              {urgentTablesCount > 0 && (
-                <Badge variant="waiter">{urgentTablesCount} con alerta</Badge>
-              )}
+              <AnimatePresence initial={false}>
+                {urgentTablesCount > 0 && (
+                  <motion.span
+                    key={urgentTablesCount}
+                    initial={{ opacity: 0, scale: 0.85 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.85 }}
+                    transition={TAP_SPRING}
+                    className="inline-flex"
+                  >
+                    <Badge variant="waiter">{urgentTablesCount} con alerta</Badge>
+                  </motion.span>
+                )}
+              </AnimatePresence>
             </div>
           </Card>
 
           <Card className="p-4 space-y-1">
             <p className="text-xs font-medium text-muted-foreground">Comandas en curso</p>
-            <div className="flex items-baseline justify-between">
+            <div className="flex items-baseline justify-between gap-2">
               <p className="text-2xl font-bold tabular-nums text-foreground">
                 {pendingOrdersCount}
               </p>
@@ -296,7 +377,7 @@ export function AdminDashboardPage() {
 
           <Card className="p-4 space-y-1">
             <p className="text-xs font-medium text-muted-foreground">{tenant.club.name}</p>
-            <div className="flex items-baseline justify-between">
+            <div className="flex items-baseline justify-between gap-2">
               <p className="text-2xl font-bold tabular-nums text-foreground">
                 {state.clubMembers.length} socios
               </p>
@@ -308,341 +389,633 @@ export function AdminDashboardPage() {
         </section>
 
         {/* Navegación principal del Panel */}
-        <div
-          role="tablist"
-          aria-label="Módulos de administración"
-          className="flex flex-wrap items-center gap-2 border-b border-border pb-3"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'salon'}
-            onClick={() => setActiveTab('salon')}
-            className={cn(
-              'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer',
-              activeTab === 'salon'
-                ? 'bg-primary text-primary-foreground'
-                : 'bg-card border border-border text-foreground hover:bg-subtle'
-            )}
+        <LayoutGroup id="admin-nav-tabs">
+          <div
+            role="tablist"
+            aria-label="Módulos de administración"
+            className="flex flex-wrap items-center gap-2 border-b border-border pb-3"
           >
-            <LayoutGrid className="size-4" />
-            Salón y Comandas
-            {pendingOrdersCount + urgentTablesCount > 0 && (
-              <span className="rounded-full bg-accent text-accent-foreground px-2 py-0.5 text-xs font-bold tabular-nums">
-                {pendingOrdersCount + urgentTablesCount}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'salon'}
+              onClick={() => setActiveTab('salon')}
+              className={cn(
+                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                activeTab === 'salon'
+                  ? 'border-transparent text-primary-foreground'
+                  : 'border-border bg-card text-foreground hover:bg-subtle'
+              )}
+            >
+              {activeTab === 'salon' && (
+                <motion.div
+                  layoutId="adminActiveTab"
+                  transition={TAB_SPRING}
+                  className="absolute -inset-px rounded-xl bg-primary shadow-xs"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-2">
+                <LayoutGrid className="size-4" />
+                Salón y Comandas
+                {pendingOrdersCount + urgentTablesCount > 0 && (
+                  <span className="rounded-full bg-accent text-accent-foreground px-2 py-0.5 text-xs font-bold tabular-nums">
+                    {pendingOrdersCount + urgentTablesCount}
+                  </span>
+                )}
               </span>
-            )}
-          </button>
+            </button>
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'club'}
-            onClick={() => setActiveTab('club')}
-            className={cn(
-              'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer',
-              activeTab === 'club'
-                ? 'bg-primary text-primary-foreground'
-                : 'bg-card border border-border text-foreground hover:bg-subtle'
-            )}
-          >
-            <Gift className="size-4" />
-            CRM {tenant.club.name}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'club'}
+              onClick={() => setActiveTab('club')}
+              className={cn(
+                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                activeTab === 'club'
+                  ? 'border-transparent text-primary-foreground'
+                  : 'border-border bg-card text-foreground hover:bg-subtle'
+              )}
+            >
+              {activeTab === 'club' && (
+                <motion.div
+                  layoutId="adminActiveTab"
+                  transition={TAB_SPRING}
+                  className="absolute -inset-px rounded-xl bg-primary shadow-xs"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-2">
+                <Gift className="size-4" />
+                CRM {tenant.club.name}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'ai'}
-            onClick={() => setActiveTab('ai')}
-            className={cn(
-              'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer',
-              activeTab === 'ai'
-                ? 'bg-primary text-primary-foreground'
-                : 'bg-card border border-border text-foreground hover:bg-subtle'
-            )}
-          >
-            <Sparkles className="size-4" />
-            Diagnóstico IA del Local
-          </button>
-        </div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'ai'}
+              onClick={() => setActiveTab('ai')}
+              className={cn(
+                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                activeTab === 'ai'
+                  ? 'border-transparent text-primary-foreground'
+                  : 'border-border bg-card text-foreground hover:bg-subtle'
+              )}
+            >
+              {activeTab === 'ai' && (
+                <motion.div
+                  layoutId="adminActiveTab"
+                  transition={TAB_SPRING}
+                  className="absolute -inset-px rounded-xl bg-primary shadow-xs"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-2">
+                <Sparkles className="size-4" />
+                Diagnóstico IA del Local
+              </span>
+            </button>
+          </div>
+        </LayoutGroup>
 
         {/* Contenido según módulo activo */}
-        {activeTab === 'salon' && (
-          <div className="grid xl:grid-cols-[1.35fr_1fr] gap-6 items-start">
-            {/* Mapa de Mesas en Vivo */}
-            <section className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-editorial text-2xl font-semibold text-foreground">
-                    Mapa de Mesas en Vivo
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Sincronizado al instante con cada mesa conectada al QR.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <Badge variant="free">Libre</Badge>
-                  <Badge variant="occupied">Ocupada</Badge>
-                  <Badge variant="waiter">Llamando mozo</Badge>
-                  <Badge variant="bill">Pidiendo cuenta</Badge>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                {tablesList.map((table) => {
-                  const meta = TABLE_STATUS_META[table.status]
-                  return (
-                    <div
-                      key={table.tableNumber}
-                      data-testid={`table-card-${table.tableNumber}`}
-                      className={cn(
-                        'rounded-2xl border p-4 flex flex-col justify-between gap-3.5 transition-all',
-                        meta.cardClass
-                      )}
-                    >
-                      <div className="space-y-2.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <h3 className="font-editorial text-xl font-semibold leading-none text-foreground">
-                              Mesa {table.tableNumber}
-                            </h3>
-                            {table.lastEventAt && table.status !== 'free' && (
-                              <p className="mt-1 text-[11px] text-muted-foreground">
-                                {formatTimeAgo(table.lastEventAt)}
-                              </p>
-                            )}
-                          </div>
-                          <Badge variant={meta.badgeVariant}>{meta.label}</Badge>
-                        </div>
-
-                        <div className="flex items-baseline justify-between pt-1">
-                          <span className="text-xs text-muted-foreground">Acumulado</span>
-                          <span className="text-base font-bold tabular-nums text-foreground">
-                            {formatARS(table.currentTotal)}
-                          </span>
-                        </div>
-
-                        {table.status === 'requesting_bill' && table.paymentMethod && (
-                          <div className="rounded-lg bg-card/85 border border-status-bill/25 px-2.5 py-1.5 text-xs font-semibold text-status-bill flex items-center gap-1.5">
-                            <Receipt className="size-3.5 shrink-0" />
-                            Paga con {PAYMENT_LABEL[table.paymentMethod]}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="space-y-2 pt-2 border-t border-border/70">
-                        {table.status === 'calling_waiter' && (
-                          <Button
-                            size="sm"
-                            className="w-full"
-                            onClick={() =>
-                              realtimeStore.markTableAttended(tenant.id, table.tableNumber)
-                            }
-                          >
-                            <Check className="size-3.5" />
-                            Marcar atendido
-                          </Button>
-                        )}
-
-                        {table.status === 'requesting_bill' && (
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            className="w-full"
-                            onClick={() =>
-                              realtimeStore.closeTable(tenant.id, table.tableNumber)
-                            }
-                          >
-                            <CheckCircle2 className="size-3.5" />
-                            Cobrar y cerrar mesa
-                          </Button>
-                        )}
-
-                        {table.status === 'occupied' && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="w-full"
-                            onClick={() =>
-                              realtimeStore.closeTable(tenant.id, table.tableNumber)
-                            }
-                          >
-                            Cerrar mesa
-                          </Button>
-                        )}
-
-                        <Button
-                          size="sm"
-                          variant="subtle"
-                          className="w-full"
-                          onClick={() => setQrTableNumber(table.tableNumber)}
-                        >
-                          <QrCode className="size-3.5" />
-                          Ver QR de Mesa
-                        </Button>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </section>
-
-            {/* Comandas en Tiempo Real */}
-            <section className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-editorial text-2xl font-semibold text-foreground">
-                    Comandas en Tiempo Real
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Flujo de barra y cocina: Nuevo → En preparación → Entregado.
-                  </p>
-                </div>
-
-                <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setOrderFilter('all')}
-                    className={cn(
-                      'rounded-md px-2.5 py-1 font-semibold cursor-pointer',
-                      orderFilter === 'all'
-                        ? 'bg-primary text-primary-foreground'
-                        : 'text-muted-foreground hover:text-foreground'
-                    )}
-                  >
-                    Todas ({state.orders.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOrderFilter('active')}
-                    className={cn(
-                      'rounded-md px-2.5 py-1 font-semibold cursor-pointer',
-                      orderFilter === 'active'
-                        ? 'bg-primary text-primary-foreground'
-                        : 'text-muted-foreground hover:text-foreground'
-                    )}
-                  >
-                    Pendientes ({pendingOrdersCount})
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-3">
-                {visibleOrders.length === 0 ? (
-                  <Card className="p-8 text-center space-y-1.5">
-                    <ChefHat className="size-7 mx-auto text-muted-foreground/60" />
-                    <p className="text-sm font-semibold text-foreground">
-                      Sin comandas pendientes
-                    </p>
+        <AnimatePresence mode="wait" initial={false}>
+          {activeTab === 'salon' && (
+            <motion.div
+              key="tab-salon"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="grid xl:grid-cols-[1.35fr_1fr] gap-6 items-start"
+            >
+              {/* Mapa de Mesas en Vivo */}
+              <section className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-editorial text-2xl font-semibold text-foreground">
+                      Mapa de Mesas en Vivo
+                    </h2>
                     <p className="text-xs text-muted-foreground">
-                      Cuando una mesa envíe un pedido desde la carta digital, aparece acá al instante.
+                      Sincronizado al instante con cada mesa conectada al QR.
                     </p>
-                  </Card>
-                ) : (
-                  visibleOrders.map((order) => {
-                    const statusMeta = ORDER_STATUS_META[order.status]
-                    return (
-                      <Card
-                        key={order.id}
-                        data-testid={`order-card-${order.id}`}
-                        className={cn(
-                          'p-4 space-y-3 transition-colors',
-                          order.status === 'new' && 'border-primary/45 bg-primary-soft/35'
-                        )}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="space-y-0.5">
-                            <div className="flex items-center gap-2">
-                              <span className="rounded-md bg-primary text-primary-foreground px-2 py-0.5 text-xs font-bold">
-                                Mesa {order.tableNumber}
-                              </span>
-                              <span className="text-xs font-semibold text-foreground">
-                                {order.id}
-                              </span>
-                              {order.customerName && (
-                                <span className="text-xs text-muted-foreground">
-                                  · {order.customerName}
-                                </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <Badge variant="free">Libre</Badge>
+                    <Badge variant="occupied">Ocupada</Badge>
+                    <Badge variant="waiter">Llamando mozo</Badge>
+                    <Badge variant="bill">Pidiendo cuenta</Badge>
+                  </div>
+                </div>
+
+                <LayoutGroup id="admin-tables">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                    {tablesList.map((table) => {
+                      const meta = TABLE_STATUS_META[table.status]
+                      const isWaiter = table.status === 'calling_waiter'
+                      const isBill = table.status === 'requesting_bill'
+                      const isUrgent = isWaiter || isBill
+
+                      return (
+                        <motion.div
+                          key={table.tableNumber}
+                          layout
+                          transition={{ layout: LAYOUT_SPRING }}
+                          data-testid={`table-card-${table.tableNumber}`}
+                          className={cn(
+                            'relative rounded-2xl border p-4 flex flex-col justify-between gap-3.5 transition-colors duration-200',
+                            meta.cardClass
+                          )}
+                        >
+                          {/* Halo perimetral GPU para mesas urgentes */}
+                          {isUrgent && !prefersReducedMotion && (
+                            <motion.span
+                              aria-hidden="true"
+                              className={cn(
+                                'pointer-events-none absolute -inset-[1px] rounded-2xl border-2',
+                                isWaiter ? 'border-status-waiter/75' : 'border-status-bill/75'
                               )}
-                            </div>
-                            <p className="text-xs text-muted-foreground flex items-center gap-1">
-                              <Clock className="size-3" />
-                              {formatClock(order.createdAt)} · {formatTimeAgo(order.createdAt)}
-                            </p>
-                          </div>
+                              animate={{ scale: [1, 1.03], opacity: [0.65, 0] }}
+                              transition={{
+                                duration: isBill ? 1.55 : 1.75,
+                                repeat: Infinity,
+                                ease: 'easeOut',
+                              }}
+                            />
+                          )}
 
-                          <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge>
-                        </div>
+                          <div className="space-y-2.5">
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <h3 className="font-editorial text-xl font-semibold leading-none text-foreground whitespace-nowrap">
+                                    Mesa {table.tableNumber}
+                                  </h3>
 
-                        <ul className="space-y-2 border-y border-border/80 py-2.5">
-                          {order.items.map((item) => (
-                            <li key={item.cartKey} className="text-sm flex justify-between gap-3">
-                              <div className="min-w-0">
-                                <p className="font-medium text-foreground">
-                                  <span className="font-bold tabular-nums text-primary">
-                                    {item.quantity}x
-                                  </span>{' '}
-                                  {item.name}
-                                </p>
-                                {item.options.length > 0 && (
-                                  <p className="text-xs text-muted-foreground">
-                                    {item.options.map((o) => o.optionLabel).join(', ')}
-                                  </p>
-                                )}
-                                {item.notes && (
-                                  <p className="text-xs italic text-secondary">
-                                    Nota: "{item.notes}"
-                                  </p>
+                                  {/* Baliza pulsante + onda expansiva */}
+                                  {isUrgent && (
+                                    <span
+                                      className="relative inline-flex size-2.5 shrink-0 items-center justify-center"
+                                      aria-hidden="true"
+                                    >
+                                      {!prefersReducedMotion && (
+                                        <>
+                                          <motion.span
+                                            className={cn(
+                                              'absolute inset-0 rounded-full',
+                                              isWaiter ? 'bg-status-waiter' : 'bg-status-bill'
+                                            )}
+                                            animate={{ scale: [1, 2.7], opacity: [0.8, 0] }}
+                                            transition={{
+                                              duration: 1.5,
+                                              repeat: Infinity,
+                                              ease: 'easeOut',
+                                            }}
+                                          />
+                                          <motion.span
+                                            className={cn(
+                                              'absolute inset-0 rounded-full',
+                                              isWaiter ? 'bg-status-waiter' : 'bg-status-bill'
+                                            )}
+                                            animate={{ scale: [1, 2.7], opacity: [0.65, 0] }}
+                                            transition={{
+                                              duration: 1.5,
+                                              delay: 0.55,
+                                              repeat: Infinity,
+                                              ease: 'easeOut',
+                                            }}
+                                          />
+                                        </>
+                                      )}
+                                      <span
+                                        className={cn(
+                                          'relative size-2 rounded-full',
+                                          isWaiter ? 'bg-status-waiter' : 'bg-status-bill'
+                                        )}
+                                      />
+                                    </span>
+                                  )}
+                                </div>
+
+                                {!isUrgent ? (
+                                  <motion.span
+                                    key={table.status}
+                                    initial={{ scale: 0.88, opacity: 0.6 }}
+                                    animate={{ scale: 1, opacity: 1 }}
+                                    transition={TAP_SPRING}
+                                    className="inline-flex shrink-0"
+                                  >
+                                    <Badge variant={meta.badgeVariant}>{meta.label}</Badge>
+                                  </motion.span>
+                                ) : (
+                                  table.lastEventAt && (
+                                    <p className="text-[11px] text-muted-foreground whitespace-nowrap">
+                                      {formatTimeAgo(table.lastEventAt)}
+                                    </p>
+                                  )
                                 )}
                               </div>
-                              <span className="text-xs font-semibold tabular-nums text-muted-foreground shrink-0">
-                                {formatARS(item.unitPrice * item.quantity)}
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
 
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="text-base font-bold tabular-nums text-foreground">
-                            {formatARS(order.total)}
-                          </span>
-
-                          {statusMeta.next ? (
-                            <Button
-                              size="sm"
-                              variant={order.status === 'new' ? 'default' : 'secondary'}
-                              onClick={() =>
-                                realtimeStore.updateOrderStatus(
-                                  tenant.id,
-                                  order.id,
-                                  statusMeta.next!
+                              {isUrgent ? (
+                                <motion.span
+                                  key={table.status}
+                                  initial={{ scale: 0.88, opacity: 0.6 }}
+                                  animate={{ scale: 1, opacity: 1 }}
+                                  transition={TAP_SPRING}
+                                  className="inline-flex"
+                                >
+                                  <Badge variant={meta.badgeVariant}>
+                                    {isWaiter && (
+                                      <motion.span
+                                        animate={
+                                          prefersReducedMotion
+                                            ? undefined
+                                            : { rotate: [0, -16, 16, -11, 11, 0] }
+                                        }
+                                        transition={{
+                                          duration: 0.7,
+                                          repeat: Infinity,
+                                          repeatDelay: 1.15,
+                                          ease: 'easeInOut',
+                                        }}
+                                        className="inline-flex origin-top"
+                                        aria-hidden="true"
+                                      >
+                                        <BellRing className="size-3" />
+                                      </motion.span>
+                                    )}
+                                    {isBill && (
+                                      <motion.span
+                                        animate={
+                                          prefersReducedMotion
+                                            ? undefined
+                                            : { scale: [1, 1.16, 1], opacity: [1, 0.7, 1] }
+                                        }
+                                        transition={{
+                                          duration: 1.35,
+                                          repeat: Infinity,
+                                          ease: 'easeInOut',
+                                        }}
+                                        className="inline-flex"
+                                        aria-hidden="true"
+                                      >
+                                        <Receipt className="size-3" />
+                                      </motion.span>
+                                    )}
+                                    {meta.label}
+                                  </Badge>
+                                </motion.span>
+                              ) : (
+                                table.lastEventAt &&
+                                table.status !== 'free' && (
+                                  <p className="text-[11px] text-muted-foreground">
+                                    {formatTimeAgo(table.lastEventAt)}
+                                  </p>
                                 )
-                              }
+                              )}
+                            </div>
+
+                            <div className="flex items-baseline justify-between pt-1">
+                              <span className="text-xs text-muted-foreground">Acumulado</span>
+                              <span className="text-base font-bold tabular-nums text-foreground">
+                                {formatARS(table.currentTotal)}
+                              </span>
+                            </div>
+
+                            <AnimatePresence initial={false}>
+                              {table.status === 'requesting_bill' && table.paymentMethod && (
+                                <motion.div
+                                  key={`payment-${table.paymentMethod}`}
+                                  initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                                  exit={{ opacity: 0, y: -4, scale: 0.97 }}
+                                  transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                                  className="rounded-lg bg-card/85 border border-status-bill/25 px-2.5 py-1.5 text-xs font-semibold text-status-bill flex items-center gap-1.5"
+                                >
+                                  <motion.span
+                                    animate={
+                                      prefersReducedMotion
+                                        ? undefined
+                                        : { scale: [1, 1.14, 1], opacity: [1, 0.72, 1] }
+                                    }
+                                    transition={{
+                                      duration: 1.4,
+                                      repeat: Infinity,
+                                      ease: 'easeInOut',
+                                    }}
+                                    className="inline-flex shrink-0"
+                                  >
+                                    <Receipt className="size-3.5" />
+                                  </motion.span>
+                                  Paga con {PAYMENT_LABEL[table.paymentMethod]}
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
+                          </div>
+
+                          <div className="space-y-2 pt-2 border-t border-border/70">
+                            {table.status === 'calling_waiter' && (
+                              <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+                                <Button
+                                  size="sm"
+                                  className="w-full"
+                                  onClick={() =>
+                                    realtimeStore.markTableAttended(tenant.id, table.tableNumber)
+                                  }
+                                >
+                                  <Check className="size-3.5" />
+                                  Marcar atendido
+                                </Button>
+                              </motion.div>
+                            )}
+
+                            {table.status === 'requesting_bill' && (
+                              <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  className="w-full"
+                                  onClick={() =>
+                                    realtimeStore.closeTable(tenant.id, table.tableNumber)
+                                  }
+                                >
+                                  <CheckCircle2 className="size-3.5" />
+                                  Cobrar y cerrar mesa
+                                </Button>
+                              </motion.div>
+                            )}
+
+                            {table.status === 'occupied' && (
+                              <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="w-full"
+                                  onClick={() =>
+                                    realtimeStore.closeTable(tenant.id, table.tableNumber)
+                                  }
+                                >
+                                  Cerrar mesa
+                                </Button>
+                              </motion.div>
+                            )}
+
+                            <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+                              <Button
+                                size="sm"
+                                variant="subtle"
+                                className="w-full"
+                                onClick={() => setQrTableNumber(table.tableNumber)}
+                              >
+                                <QrCode className="size-3.5" />
+                                Ver QR de Mesa
+                              </Button>
+                            </motion.div>
+                          </div>
+                        </motion.div>
+                      )
+                    })}
+                  </div>
+                </LayoutGroup>
+              </section>
+
+              {/* Comandas en Tiempo Real */}
+              <section className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-editorial text-2xl font-semibold text-foreground">
+                      Comandas en Tiempo Real
+                    </h2>
+                    <p className="text-xs text-muted-foreground">
+                      Flujo de barra y cocina: Nuevo → En preparación → Entregado.
+                    </p>
+                  </div>
+
+                  <LayoutGroup id="admin-order-filter">
+                    <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setOrderFilter('all')}
+                        className={cn(
+                          'relative rounded-md px-2.5 py-1 font-semibold cursor-pointer transition-colors select-none',
+                          orderFilter === 'all'
+                            ? 'text-primary-foreground'
+                            : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {orderFilter === 'all' && (
+                          <motion.div
+                            layoutId="adminOrderFilterPill"
+                            transition={TAB_SPRING}
+                            className="absolute inset-0 rounded-md bg-primary"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="relative z-10">Todas ({state.orders.length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOrderFilter('active')}
+                        className={cn(
+                          'relative rounded-md px-2.5 py-1 font-semibold cursor-pointer transition-colors select-none',
+                          orderFilter === 'active'
+                            ? 'text-primary-foreground'
+                            : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {orderFilter === 'active' && (
+                          <motion.div
+                            layoutId="adminOrderFilterPill"
+                            transition={TAB_SPRING}
+                            className="absolute inset-0 rounded-md bg-primary"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="relative z-10">
+                          Pendientes ({pendingOrdersCount})
+                        </span>
+                      </button>
+                    </div>
+                  </LayoutGroup>
+                </div>
+
+                <LayoutGroup id="admin-orders">
+                  <div className="relative flex flex-col gap-3">
+                    <AnimatePresence mode="popLayout" initial={false}>
+                      {visibleOrders.length === 0 ? (
+                        <motion.div
+                          key="empty-orders"
+                          layout
+                          initial={{ opacity: 0, scale: 0.98 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          exit={{ opacity: 0, scale: 0.98, transition: { duration: 0.14 } }}
+                          transition={{ duration: 0.18 }}
+                        >
+                          <Card className="p-8 text-center space-y-1.5">
+                            <ChefHat className="size-7 mx-auto text-muted-foreground/60" />
+                            <p className="text-sm font-semibold text-foreground">
+                              Sin comandas pendientes
+                            </p>
+                            <p className="text-xs text-muted-foreground">
+                              Cuando una mesa envíe un pedido desde la carta digital, aparece acá al instante.
+                            </p>
+                          </Card>
+                        </motion.div>
+                      ) : (
+                        visibleOrders.map((order) => {
+                          const statusMeta = ORDER_STATUS_META[order.status]
+                          return (
+                            <motion.div
+                              key={order.id}
+                              layout
+                              data-testid={`order-card-${order.id}`}
+                              initial={{ opacity: 0, y: -12, scale: 0.98 }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={{ opacity: 0, scale: 0.96, transition: { duration: 0.15 } }}
+                              transition={{
+                                layout: LAYOUT_SPRING,
+                                opacity: { duration: 0.2 },
+                                y: { duration: 0.22, ease: [0.16, 1, 0.3, 1] },
+                                scale: { duration: 0.2 },
+                              }}
+                              className={cn(
+                                'rounded-xl border border-border bg-card text-card-foreground p-4 space-y-3 transition-colors duration-200',
+                                order.status === 'new' && 'border-primary/45 bg-primary-soft/35',
+                                order.status === 'preparing' &&
+                                  'border-status-waiter/45 bg-waiter-soft/20',
+                                order.status === 'delivered' && 'border-border/80 bg-subtle/35'
+                              )}
                             >
-                              {statusMeta.nextLabel}
-                            </Button>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-xs font-semibold text-status-free">
-                              <CheckCircle2 className="size-4" />
-                              Servido en mesa
-                            </span>
-                          )}
-                        </div>
-                      </Card>
-                    )
-                  })
-                )}
-              </div>
-            </section>
-          </div>
-        )}
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="space-y-0.5">
+                                  <div className="flex items-center gap-2">
+                                    <span className="rounded-md bg-primary text-primary-foreground px-2 py-0.5 text-xs font-bold">
+                                      Mesa {order.tableNumber}
+                                    </span>
+                                    <span className="text-xs font-semibold text-foreground">
+                                      {order.id}
+                                    </span>
+                                    {order.customerName && (
+                                      <span className="text-xs text-muted-foreground">
+                                        · {order.customerName}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-muted-foreground flex items-center gap-1">
+                                    <Clock className="size-3" />
+                                    {formatClock(order.createdAt)} · {formatTimeAgo(order.createdAt)}
+                                  </p>
+                                </div>
 
-        {activeTab === 'club' && (
-          <ClubCrmPanel tenant={tenant} members={state.clubMembers} />
-        )}
+                                <motion.span
+                                  key={order.status}
+                                  initial={{ scale: 0.84, opacity: 0.55 }}
+                                  animate={{ scale: 1, opacity: 1 }}
+                                  transition={{ type: 'spring', stiffness: 520, damping: 26 }}
+                                  className="inline-flex shrink-0"
+                                >
+                                  <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge>
+                                </motion.span>
+                              </div>
 
-        {activeTab === 'ai' && <AiAnalystPanel tenant={tenant} state={state} />}
+                              <ul className="space-y-2 border-y border-border/80 py-2.5">
+                                {order.items.map((item) => (
+                                  <li key={item.cartKey} className="text-sm flex justify-between gap-3">
+                                    <div className="min-w-0">
+                                      <p className="font-medium text-foreground">
+                                        <span className="font-bold tabular-nums text-primary">
+                                          {item.quantity}x
+                                        </span>{' '}
+                                        {item.name}
+                                      </p>
+                                      {item.options.length > 0 && (
+                                        <p className="text-xs text-muted-foreground">
+                                          {item.options.map((o) => o.optionLabel).join(', ')}
+                                        </p>
+                                      )}
+                                      {item.notes && (
+                                        <p className="text-xs italic text-secondary">
+                                          Nota: "{item.notes}"
+                                        </p>
+                                      )}
+                                    </div>
+                                    <span className="text-xs font-semibold tabular-nums text-muted-foreground shrink-0">
+                                      {formatARS(item.unitPrice * item.quantity)}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+
+                              <div className="flex items-center justify-between gap-3">
+                                <span className="text-base font-bold tabular-nums text-foreground">
+                                  {formatARS(order.total)}
+                                </span>
+
+                                {statusMeta.next ? (
+                                  <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+                                    <Button
+                                      size="sm"
+                                      variant={order.status === 'new' ? 'default' : 'secondary'}
+                                      onClick={() =>
+                                        realtimeStore.updateOrderStatus(
+                                          tenant.id,
+                                          order.id,
+                                          statusMeta.next!
+                                        )
+                                      }
+                                    >
+                                      {statusMeta.nextLabel}
+                                    </Button>
+                                  </motion.div>
+                                ) : (
+                                  <motion.span
+                                    initial={{ opacity: 0.5, scale: 0.88 }}
+                                    animate={{ opacity: 1, scale: 1 }}
+                                    transition={TAP_SPRING}
+                                    className="inline-flex items-center gap-1 text-xs font-semibold text-status-free"
+                                  >
+                                    <CheckCircle2 className="size-4" />
+                                    Servido en mesa
+                                  </motion.span>
+                                )}
+                              </div>
+                            </motion.div>
+                          )
+                        })
+                      )}
+                    </AnimatePresence>
+                  </div>
+                </LayoutGroup>
+              </section>
+            </motion.div>
+          )}
+
+          {activeTab === 'club' && (
+            <motion.div
+              key="tab-club"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            >
+              <ClubCrmPanel tenant={tenant} members={state.clubMembers} />
+            </motion.div>
+          )}
+
+          {activeTab === 'ai' && (
+            <motion.div
+              key="tab-ai"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            >
+              <AiAnalystPanel tenant={tenant} state={state} />
+            </motion.div>
+          )}
+        </AnimatePresence>
       </main>
 
       <TableQRModal

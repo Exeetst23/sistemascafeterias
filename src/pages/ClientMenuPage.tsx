@@ -1,5 +1,12 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
+import {
+  AnimatePresence,
+  LayoutGroup,
+  motion,
+  useAnimate,
+  useReducedMotion,
+} from 'motion/react'
 import {
   BellRing,
   CheckCircle2,
@@ -33,11 +40,15 @@ import type {
 } from '@/types/domain'
 
 const WAITER_COOLDOWN_SECONDS = 30
+const CATEGORY_PILL_SPRING = { type: 'spring' as const, stiffness: 460, damping: 34 }
+const TACTILE_SPRING = { type: 'spring' as const, stiffness: 520, damping: 32, mass: 0.65 }
+const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1]
 
 export function ClientMenuPage() {
   const { tenantId } = useParams()
   const [searchParams, setSearchParams] = useSearchParams()
   const { tenant, state } = useTenantRealtime(tenantId)
+  const prefersReducedMotion = useReducedMotion()
 
   const parsedMesa = Number(searchParams.get('mesa'))
   const tableNumber =
@@ -48,6 +59,7 @@ export function ClientMenuPage() {
   const [activeCategory, setActiveCategory] = useState<'all' | MenuCategoryId>('all')
   const [onlySinTacc, setOnlySinTacc] = useState(false)
   const [tableMenuOpen, setTableMenuOpen] = useState(false)
+  const tableSwitcherRef = useRef<HTMLDivElement>(null)
 
   const [cart, setCart] = useState<CartItem[]>([])
   const [selectedProduct, setSelectedProduct] = useState<MenuItem | null>(null)
@@ -58,6 +70,8 @@ export function ClientMenuPage() {
 
   const [waiterCooldown, setWaiterCooldown] = useState(0)
   const [toast, setToast] = useState<string | null>(null)
+
+  const [cartBarScope, animateCartBar] = useAnimate()
 
   const memberStorageKey = `club_member_id_${tenant.id}`
   const [memberId, setMemberId] = useState<string | null>(() => {
@@ -76,6 +90,29 @@ export function ClientMenuPage() {
   useEffect(() => {
     document.title = `${tenant.name} · Mesa ${tableNumber}`
   }, [tenant.name, tableNumber])
+
+  useEffect(() => {
+    if (!tableMenuOpen) return
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        tableSwitcherRef.current &&
+        !tableSwitcherRef.current.contains(event.target as Node)
+      ) {
+        setTableMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setTableMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [tableMenuOpen])
 
   useEffect(() => {
     if (waiterCooldown <= 0) return
@@ -106,16 +143,40 @@ export function ClientMenuPage() {
   }, [tenant.menu, activeCategory, onlySinTacc])
 
   const groupedSections = useMemo(() => {
+    let runningIndex = 0
     return tenant.categories
-      .map((cat) => ({
-        ...cat,
-        items: filteredMenu.filter((item) => item.category === cat.id),
-      }))
+      .map((cat) => {
+        const items = filteredMenu.filter((item) => item.category === cat.id)
+        const startIndex = runningIndex
+        runningIndex += items.length
+        return {
+          ...cat,
+          items,
+          startIndex,
+        }
+      })
       .filter((sec) => sec.items.length > 0)
   }, [tenant.categories, filteredMenu])
 
   const cartCount = cart.reduce((sum, i) => sum + i.quantity, 0)
   const cartTotal = cart.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0)
+  const prevCartCountRef = useRef(cartCount)
+
+  useEffect(() => {
+    if (
+      !prefersReducedMotion &&
+      cartCount > 0 &&
+      cartCount !== prevCartCountRef.current &&
+      cartBarScope.current
+    ) {
+      void animateCartBar(
+        cartBarScope.current,
+        { scale: [1, 1.035, 0.992, 1] },
+        { duration: 0.34, ease: EASE_OUT_EXPO }
+      )
+    }
+    prevCartCountRef.current = cartCount
+  }, [cartCount, animateCartBar, cartBarScope, prefersReducedMotion])
 
   const handleAddToCart = (incoming: CartItem) => {
     setCart((prev) => {
@@ -208,14 +269,30 @@ export function ClientMenuPage() {
     setToast(`Cambiaste a Mesa ${num}`)
   }
 
+  const showWaiterBanner = waiterCooldown > 0 || tableState?.status === 'calling_waiter'
+  const showFloatingBar = cartCount > 0 || tableOrders.length > 0
+  const filterKey = `${activeCategory}-${onlySinTacc ? 'tacc' : 'all'}`
+
   return (
     <div className="min-h-dvh bg-background paper-grain text-foreground pb-28">
       <div className="mx-auto w-full max-w-[480px] min-h-dvh bg-background sm:border-x sm:border-border/70">
         {/* Header Editorial de Marca */}
-        <header className="px-4 pt-4 pb-3 border-b border-border bg-card/90">
+        <motion.header
+          initial={{ opacity: 0, y: -8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.3, ease: EASE_OUT_EXPO }}
+          className="px-4 pt-4 pb-3 border-b border-border bg-card/90 backdrop-blur-xs"
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-3 min-w-0">
-              <TenantLogo tenant={tenant} size="md" />
+              <motion.div
+                initial={{ opacity: 0, scale: 0.9 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                className="shrink-0"
+              >
+                <TenantLogo tenant={tenant} size="md" />
+              </motion.div>
               <div className="min-w-0">
                 <h1 className="font-editorial text-xl font-semibold leading-tight tracking-tight text-foreground truncate">
                   {tenant.name}
@@ -230,44 +307,71 @@ export function ClientMenuPage() {
             </div>
 
             {/* Indicador Mesa + Selector discreto para demo */}
-            <div className="relative flex items-center gap-1.5 shrink-0">
-              <button
+            <div
+              ref={tableSwitcherRef}
+              className="relative flex items-center gap-1.5 shrink-0"
+            >
+              <motion.button
                 type="button"
+                whileTap={{ scale: 0.96 }}
+                transition={TACTILE_SPRING}
                 onClick={() => setTableMenuOpen((v) => !v)}
                 aria-expanded={tableMenuOpen}
                 aria-label="Cambiar número de mesa"
-                className="inline-flex items-center gap-1.5 rounded-full bg-primary text-primary-foreground px-3 py-1.5 text-xs font-semibold cursor-pointer hover:opacity-92 transition-opacity"
+                className="inline-flex items-center gap-1.5 rounded-full bg-primary text-primary-foreground px-3 py-1.5 text-xs font-semibold cursor-pointer hover:opacity-92 transition-opacity shadow-xs"
               >
+                <span className="relative flex size-2 shrink-0" aria-hidden="true">
+                  <span className="absolute inline-flex size-full animate-ping rounded-full bg-accent opacity-80" />
+                  <span className="relative inline-flex size-2 rounded-full bg-accent" />
+                </span>
                 <span>Mesa {tableNumber}</span>
-                <ChevronDown className="size-3.5 opacity-80" />
-              </button>
+                <motion.span
+                  animate={{ rotate: tableMenuOpen ? 180 : 0 }}
+                  transition={CATEGORY_PILL_SPRING}
+                  className="inline-flex items-center"
+                >
+                  <ChevronDown className="size-3.5 opacity-80" />
+                </motion.span>
+              </motion.button>
 
-              {tableMenuOpen && (
-                <div className="absolute right-0 top-10 z-30 w-44 rounded-xl border border-border bg-card p-2 shadow-lg animate-pop-in">
-                  <p className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                    Probar otra mesa
-                  </p>
-                  <div className="grid grid-cols-2 gap-1">
-                    {Array.from({ length: tenant.tableCount }, (_, i) => i + 1).map(
-                      (num) => (
-                        <button
-                          key={num}
-                          type="button"
-                          onClick={() => handleSelectTable(num)}
-                          className={cn(
-                            'rounded-lg px-2 py-1.5 text-xs font-semibold text-left cursor-pointer transition-colors',
-                            num === tableNumber
-                              ? 'bg-primary text-primary-foreground'
-                              : 'hover:bg-subtle text-foreground'
-                          )}
-                        >
-                          Mesa {num}
-                        </button>
-                      )
-                    )}
-                  </div>
-                </div>
-              )}
+              <AnimatePresence>
+                {tableMenuOpen && (
+                  <motion.div
+                    key="table-switcher-popover"
+                    initial={{ opacity: 0, scale: 0.94, y: -6 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.95, y: -4 }}
+                    transition={{ type: 'spring', stiffness: 480, damping: 32 }}
+                    style={{ transformOrigin: 'top right' }}
+                    className="absolute right-0 top-10 z-30 w-44 rounded-xl border border-border bg-card p-2 shadow-lg"
+                  >
+                    <p className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                      Probar otra mesa
+                    </p>
+                    <div className="grid grid-cols-2 gap-1">
+                      {Array.from({ length: tenant.tableCount }, (_, i) => i + 1).map(
+                        (num) => (
+                          <motion.button
+                            key={num}
+                            type="button"
+                            whileTap={{ scale: 0.96 }}
+                            transition={TACTILE_SPRING}
+                            onClick={() => handleSelectTable(num)}
+                            className={cn(
+                              'rounded-lg px-2 py-1.5 text-xs font-semibold text-left cursor-pointer transition-colors',
+                              num === tableNumber
+                                ? 'bg-primary text-primary-foreground'
+                                : 'hover:bg-subtle text-foreground'
+                            )}
+                          >
+                            Mesa {num}
+                          </motion.button>
+                        )
+                      )}
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           </div>
 
@@ -276,7 +380,10 @@ export function ClientMenuPage() {
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
               {tenant.bakeryPartner && (
                 <span className="truncate">
-                  Pastelería propia <strong className="text-foreground font-medium">{tenant.bakeryPartner}</strong>
+                  Pastelería propia{' '}
+                  <strong className="text-foreground font-medium">
+                    {tenant.bakeryPartner}
+                  </strong>
                 </span>
               )}
               {tenant.petFriendly && (
@@ -296,52 +403,90 @@ export function ClientMenuPage() {
               Caja
             </Link>
           </div>
-        </header>
+        </motion.header>
 
         {/* Banner breve de mesa activa si ya pidió o llamó */}
-        {(waiterCooldown > 0 || tableState?.status === 'calling_waiter') && (
-          <div className="mx-4 mt-3 rounded-xl border border-status-waiter/45 bg-waiter-soft px-3.5 py-2.5 flex items-center justify-between gap-2 animate-fade-in">
-            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-              <CheckCircle2 className="size-4 text-primary shrink-0" />
-              <span>Mozo en camino a la Mesa {tableNumber}</span>
-            </div>
-            {waiterCooldown > 0 && (
-              <span className="text-xs font-bold tabular-nums text-muted-foreground">
-                {waiterCooldown}s
-              </span>
-            )}
-          </div>
-        )}
+        <AnimatePresence initial={false}>
+          {showWaiterBanner && (
+            <motion.div
+              key="waiter-active-banner"
+              initial={{ opacity: 0, y: -8, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.98 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="mx-4 mt-3 overflow-hidden rounded-xl border border-status-waiter/45 bg-waiter-soft px-3.5 py-2.5 flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2.5 text-xs font-semibold text-foreground min-w-0">
+                <span className="relative flex size-5 items-center justify-center rounded-full shrink-0">
+                  <span aria-hidden="true" className="radar-ring" />
+                  <CheckCircle2 className="relative z-10 size-4 text-primary shrink-0" />
+                </span>
+                <span className="truncate">Mozo en camino a la Mesa {tableNumber}</span>
+              </div>
+              {waiterCooldown > 0 && (
+                <span className="text-xs font-bold tabular-nums text-muted-foreground shrink-0">
+                  {waiterCooldown}s
+                </span>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Acciones Rápidas de Salón + Club + Mozo IA */}
         <section className="px-4 pt-3.5 pb-2 space-y-2.5" aria-label="Acciones de salón">
           <div className="grid grid-cols-2 gap-2.5">
-            <button
+            <motion.button
               type="button"
               onClick={handleCallWaiter}
               disabled={waiterCooldown > 0}
+              whileTap={waiterCooldown > 0 ? undefined : { scale: 0.96 }}
+              transition={TACTILE_SPRING}
               className={cn(
-                'flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs sm:text-sm font-semibold transition-all cursor-pointer active:scale-[0.98]',
+                'relative overflow-hidden flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs sm:text-sm font-semibold transition-colors cursor-pointer',
                 waiterCooldown > 0
-                  ? 'border-status-waiter/50 bg-waiter-soft text-foreground cursor-default'
+                  ? 'border-status-waiter/55 bg-waiter-soft text-foreground cursor-default'
                   : 'border-border bg-card text-foreground hover:border-primary/40 hover:bg-subtle/60'
               )}
             >
-              <BellRing
-                className={cn(
-                  'size-4 shrink-0',
-                  waiterCooldown > 0 ? 'text-primary' : 'text-secondary'
+              <span className="relative flex size-6 items-center justify-center rounded-full shrink-0">
+                {waiterCooldown > 0 && (
+                  <>
+                    <span aria-hidden="true" className="radar-ring" />
+                    <span aria-hidden="true" className="radar-ring radar-ring-delayed" />
+                  </>
                 )}
-              />
-              <span className="truncate">
+                <motion.span
+                  animate={
+                    waiterCooldown > 0
+                      ? { rotate: [0, -14, 14, -8, 8, 0] }
+                      : { rotate: 0 }
+                  }
+                  transition={
+                    waiterCooldown > 0
+                      ? { duration: 0.65, repeat: Infinity, repeatDelay: 1.5 }
+                      : { duration: 0.15 }
+                  }
+                  className="relative z-10 inline-flex items-center justify-center"
+                >
+                  <BellRing
+                    className={cn(
+                      'size-4 shrink-0',
+                      waiterCooldown > 0 ? 'text-primary' : 'text-secondary'
+                    )}
+                  />
+                </motion.span>
+              </span>
+              <span className="relative z-10 truncate">
                 {waiterCooldown > 0 ? `Mozo en camino (${waiterCooldown}s)` : 'Llamar al mozo'}
               </span>
-            </button>
+            </motion.button>
 
-            <button
+            <motion.button
               type="button"
               onClick={() => setBillOpen(true)}
-              className="flex items-center justify-center gap-2 rounded-xl border border-border bg-card px-3 py-3 text-xs sm:text-sm font-semibold text-foreground hover:border-primary/40 hover:bg-subtle/60 transition-all cursor-pointer active:scale-[0.98]"
+              whileTap={{ scale: 0.96 }}
+              transition={TACTILE_SPRING}
+              className="flex items-center justify-center gap-2 rounded-xl border border-border bg-card px-3 py-3 text-xs sm:text-sm font-semibold text-foreground hover:border-primary/40 hover:bg-subtle/60 transition-colors cursor-pointer"
             >
               <Receipt className="size-4 shrink-0 text-primary" />
               <span className="truncate">
@@ -351,17 +496,19 @@ export function ClientMenuPage() {
                     ? `Cuenta · ${formatARS(tableState.currentTotal)}`
                     : 'Pedir la cuenta'}
               </span>
-            </button>
+            </motion.button>
           </div>
 
           <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2.5">
-            <button
+            <motion.button
               type="button"
               onClick={() => setWaiterAiOpen(true)}
-              className="min-w-0 flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary-soft px-3.5 py-2.5 text-left transition-colors hover:bg-primary/15 cursor-pointer active:scale-[0.99]"
+              whileTap={{ scale: 0.97 }}
+              transition={TACTILE_SPRING}
+              className="min-w-0 flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary-soft px-3.5 py-2.5 text-left transition-colors hover:bg-primary/15 cursor-pointer"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <span className="size-8 rounded-full bg-primary text-primary-foreground flex items-center justify-center shrink-0">
+                <span className="size-8 rounded-full bg-primary text-primary-foreground flex items-center justify-center shrink-0 shadow-xs">
                   <Sparkles className="size-4" />
                 </span>
                 <div className="min-w-0">
@@ -376,19 +523,21 @@ export function ClientMenuPage() {
               <span className="text-xs font-semibold text-primary shrink-0">
                 Abrir
               </span>
-            </button>
+            </motion.button>
 
-            <button
+            <motion.button
               type="button"
               data-testid="open-club-btn"
               onClick={() => setClubOpen(true)}
-              className="shrink-0 flex flex-col items-center justify-center rounded-xl border border-accent/60 bg-accent-soft px-3 py-2 text-center hover:opacity-90 transition-opacity cursor-pointer active:scale-[0.98]"
+              whileTap={{ scale: 0.96 }}
+              transition={TACTILE_SPRING}
+              className="shrink-0 flex flex-col items-center justify-center rounded-xl border border-accent/60 bg-accent-soft px-3 py-2 text-center hover:opacity-92 transition-opacity cursor-pointer"
             >
               <Gift className="size-4 text-foreground mb-0.5" />
               <span className="text-[11px] font-bold leading-tight text-foreground whitespace-nowrap">
                 {currentMember ? `${currentMember.points} pts` : 'Club'}
               </span>
-            </button>
+            </motion.button>
           </div>
         </section>
 
@@ -397,53 +546,89 @@ export function ClientMenuPage() {
           aria-label="Categorías de la carta"
           className="sticky top-0 z-20 mt-2 bg-background/95 backdrop-blur-sm border-y border-border px-4 py-2.5"
         >
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            <button
-              type="button"
-              onClick={() => setActiveCategory('all')}
-              className={cn(
-                'shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer',
-                activeCategory === 'all'
-                  ? 'bg-primary text-primary-foreground'
-                  : 'bg-subtle text-foreground hover:bg-border/70'
-              )}
-            >
-              Toda la carta
-            </button>
-            {tenant.categories.map((cat) => (
-              <button
-                key={cat.id}
+          <LayoutGroup id="client-menu-categories">
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              <motion.button
                 type="button"
-                onClick={() => setActiveCategory(cat.id)}
+                whileTap={{ scale: 0.96 }}
+                transition={TACTILE_SPRING}
+                onClick={() => setActiveCategory('all')}
+                aria-pressed={activeCategory === 'all'}
                 className={cn(
-                  'shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer',
-                  activeCategory === cat.id
-                    ? 'bg-primary text-primary-foreground'
-                    : 'bg-subtle text-foreground hover:bg-border/70'
+                  'relative shrink-0 rounded-full bg-subtle px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
+                  activeCategory === 'all'
+                    ? 'text-primary-foreground'
+                    : 'text-foreground hover:bg-border/70'
                 )}
               >
-                {cat.label}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => setOnlySinTacc((v) => !v)}
-              className={cn(
-                'shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer',
-                onlySinTacc
-                  ? 'border-accent bg-accent text-accent-foreground'
-                  : 'border-border bg-card text-muted-foreground hover:text-foreground'
-              )}
-            >
-              Sin TACC
-            </button>
-          </div>
+                {activeCategory === 'all' && (
+                  <motion.span
+                    layoutId="activeCategoryPill"
+                    transition={CATEGORY_PILL_SPRING}
+                    className="absolute inset-0 rounded-full bg-primary shadow-xs"
+                  />
+                )}
+                <span className="relative z-10">Toda la carta</span>
+              </motion.button>
+
+              {tenant.categories.map((cat) => {
+                const isActive = activeCategory === cat.id
+                return (
+                  <motion.button
+                    key={cat.id}
+                    type="button"
+                    whileTap={{ scale: 0.96 }}
+                    transition={TACTILE_SPRING}
+                    onClick={() => setActiveCategory(cat.id)}
+                    aria-pressed={isActive}
+                    className={cn(
+                      'relative shrink-0 rounded-full bg-subtle px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
+                      isActive
+                        ? 'text-primary-foreground'
+                        : 'text-foreground hover:bg-border/70'
+                    )}
+                  >
+                    {isActive && (
+                      <motion.span
+                        layoutId="activeCategoryPill"
+                        transition={CATEGORY_PILL_SPRING}
+                        className="absolute inset-0 rounded-full bg-primary shadow-xs"
+                      />
+                    )}
+                    <span className="relative z-10">{cat.label}</span>
+                  </motion.button>
+                )
+              })}
+
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.96 }}
+                transition={TACTILE_SPRING}
+                onClick={() => setOnlySinTacc((v) => !v)}
+                aria-pressed={onlySinTacc}
+                className={cn(
+                  'shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
+                  onlySinTacc
+                    ? 'border-accent bg-accent text-accent-foreground shadow-xs'
+                    : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                )}
+              >
+                Sin TACC
+              </motion.button>
+            </div>
+          </LayoutGroup>
         </nav>
 
         {/* Listado Editorial de Productos */}
         <main className="px-4 py-5 space-y-7">
           {groupedSections.length === 0 ? (
-            <div className="py-12 text-center space-y-2">
+            <motion.div
+              key={`empty-${filterKey}`}
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+              className="py-12 text-center space-y-2"
+            >
               <UtensilsCrossed className="size-8 mx-auto text-muted-foreground/60" />
               <p className="text-sm font-semibold text-foreground">
                 No hay platos en esta categoría con ese filtro
@@ -458,80 +643,101 @@ export function ClientMenuPage() {
               >
                 Ver toda la carta
               </Button>
-            </div>
+            </motion.div>
           ) : (
-            groupedSections.map((section) => (
-              <section key={section.id} className="space-y-3">
-                <div className="flex items-baseline justify-between border-b border-border pb-2">
+            groupedSections.map((section, sectionIdx) => (
+              <section key={`${filterKey}-${section.id}`} className="space-y-3">
+                <motion.div
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.2,
+                    delay: Math.min(sectionIdx * 0.04, 0.12),
+                    ease: EASE_OUT_EXPO,
+                  }}
+                  className="flex items-baseline justify-between border-b border-border pb-2"
+                >
                   <h2 className="font-editorial text-2xl font-semibold text-foreground">
                     {section.label}
                   </h2>
                   <span className="text-xs text-muted-foreground tabular-nums">
                     {section.items.length} opciones
                   </span>
-                </div>
+                </motion.div>
 
                 <div className="divide-y divide-border/80">
-                  {section.items.map((item) => (
-                    <article
-                      key={item.id}
-                      onClick={() => setSelectedProduct(item)}
-                      className="group py-4 first:pt-1 flex items-start gap-3.5 cursor-pointer"
-                    >
-                      <div className="flex-1 min-w-0 space-y-1.5">
-                        {item.badges.length > 0 && (
-                          <div className="flex flex-wrap gap-1">
-                            {item.badges.map((badge) => (
-                              <Badge
-                                key={badge}
-                                variant={
-                                  badge === 'Recomendado'
-                                    ? 'default'
-                                    : badge === 'Sin TACC'
-                                      ? 'accent'
-                                      : 'outline'
-                                }
-                              >
-                                {badge}
-                              </Badge>
-                            ))}
+                  {section.items.map((item, itemIdx) => {
+                    const globalIdx = section.startIndex + itemIdx
+                    return (
+                      <motion.article
+                        key={`${filterKey}-${item.id}`}
+                        initial={{ opacity: 0, y: 12, scale: 0.98 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        transition={{
+                          duration: 0.22,
+                          delay: Math.min(globalIdx * 0.035, 0.28),
+                          ease: EASE_OUT_EXPO,
+                        }}
+                        onClick={() => setSelectedProduct(item)}
+                        className="group py-4 first:pt-1 flex items-start gap-3.5 cursor-pointer"
+                      >
+                        <div className="flex-1 min-w-0 space-y-1.5">
+                          {item.badges.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {item.badges.map((badge) => (
+                                <Badge
+                                  key={badge}
+                                  variant={
+                                    badge === 'Recomendado'
+                                      ? 'default'
+                                      : badge === 'Sin TACC'
+                                        ? 'accent'
+                                        : 'outline'
+                                  }
+                                >
+                                  {badge}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+
+                          <h3 className="font-editorial text-[17px] font-semibold leading-snug text-foreground group-hover:text-primary transition-colors">
+                            {item.name}
+                          </h3>
+
+                          <p className="text-xs leading-relaxed text-muted-foreground line-clamp-2">
+                            {item.description}
+                          </p>
+
+                          <div className="flex items-center justify-between pt-1.5">
+                            <span className="text-base font-bold tabular-nums text-foreground">
+                              {formatARS(item.price)}
+                            </span>
+                            <motion.button
+                              type="button"
+                              whileTap={{ scale: 0.96 }}
+                              transition={TACTILE_SPRING}
+                              onClick={(e) => handleQuickAdd(item, e)}
+                              aria-label={`Agregar ${item.name}`}
+                              className="inline-flex items-center gap-1 rounded-full bg-subtle px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-primary hover:text-primary-foreground transition-colors cursor-pointer"
+                            >
+                              <Plus className="size-3.5" />
+                              Agregar
+                            </motion.button>
                           </div>
-                        )}
-
-                        <h3 className="font-editorial text-[17px] font-semibold leading-snug text-foreground group-hover:text-primary transition-colors">
-                          {item.name}
-                        </h3>
-
-                        <p className="text-xs leading-relaxed text-muted-foreground line-clamp-2">
-                          {item.description}
-                        </p>
-
-                        <div className="flex items-center justify-between pt-1.5">
-                          <span className="text-base font-bold tabular-nums text-foreground">
-                            {formatARS(item.price)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={(e) => handleQuickAdd(item, e)}
-                            aria-label={`Agregar ${item.name}`}
-                            className="inline-flex items-center gap-1 rounded-full bg-subtle px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-primary hover:text-primary-foreground transition-colors cursor-pointer"
-                          >
-                            <Plus className="size-3.5" />
-                            Agregar
-                          </button>
                         </div>
-                      </div>
 
-                      <div className="relative size-24 sm:size-26 shrink-0 overflow-hidden rounded-xl border border-border/70 bg-subtle">
-                        <img
-                          src={item.image}
-                          alt={item.name}
-                          loading="lazy"
-                          className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                        />
-                      </div>
-                    </article>
-                  ))}
+                        <div className="relative size-24 sm:size-26 shrink-0 overflow-hidden rounded-xl border border-border/70 bg-subtle">
+                          <img
+                            src={item.image}
+                            alt={item.name}
+                            loading="lazy"
+                            className="size-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.06] group-active:scale-[1.03]"
+                          />
+                        </div>
+                      </motion.article>
+                    )
+                  })}
                 </div>
               </section>
             ))
@@ -573,40 +779,76 @@ export function ClientMenuPage() {
       </div>
 
       {/* Carrito flotante inferior */}
-      {(cartCount > 0 || tableOrders.length > 0) && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2rem)] max-w-[448px]">
-          <button
-            type="button"
-            onClick={() => setCartOpen(true)}
-            className="w-full flex items-center justify-between gap-3 rounded-2xl bg-primary text-primary-foreground px-4 py-3.5 shadow-xl cursor-pointer hover:opacity-95 transition-all active:scale-[0.99]"
-          >
-            <div className="flex items-center gap-2.5">
-              <span className="size-7 rounded-full bg-primary-foreground/15 text-xs font-bold tabular-nums flex items-center justify-center">
-                {cartCount > 0 ? cartCount : tableOrders.length}
-              </span>
-              <span className="text-sm font-semibold">
-                {cartCount > 0
-                  ? 'Ver mi pedido'
-                  : `Pedidos enviados (${tableOrders.length})`}
-              </span>
-            </div>
-            <span className="flex items-center gap-1.5 text-sm font-bold tabular-nums">
-              {cartCount > 0 ? formatARS(cartTotal) : formatARS(tableState?.currentTotal ?? 0)}
-              <ShoppingBag className="size-4 opacity-90" />
-            </span>
-          </button>
-        </div>
-      )}
+      <div className="pointer-events-none fixed inset-x-0 bottom-safe z-30 mx-auto w-full max-w-[480px] px-4">
+        <AnimatePresence>
+          {showFloatingBar && (
+            <motion.div
+              key="floating-cart-bar"
+              initial={{ opacity: 0, y: 28, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 24, scale: 0.95 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 30 }}
+              className="pointer-events-auto"
+            >
+              <motion.button
+                ref={cartBarScope}
+                type="button"
+                whileTap={{ scale: 0.97 }}
+                transition={TACTILE_SPRING}
+                onClick={() => setCartOpen(true)}
+                className="w-full flex items-center justify-between gap-3 rounded-2xl bg-primary text-primary-foreground px-4 py-3.5 shadow-xl cursor-pointer hover:opacity-95 transition-opacity"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="relative size-7 overflow-hidden rounded-full bg-primary-foreground/15 text-xs font-bold tabular-nums flex items-center justify-center shrink-0">
+                    <AnimatePresence mode="popLayout" initial={false}>
+                      <motion.span
+                        key={cartCount > 0 ? cartCount : `orders-${tableOrders.length}`}
+                        initial={{ y: -12, opacity: 0, scale: 0.72 }}
+                        animate={{ y: 0, opacity: 1, scale: 1 }}
+                        exit={{ y: 12, opacity: 0, scale: 0.72 }}
+                        transition={{ type: 'spring', stiffness: 500, damping: 28 }}
+                        className="inline-block"
+                      >
+                        {cartCount > 0 ? cartCount : tableOrders.length}
+                      </motion.span>
+                    </AnimatePresence>
+                  </span>
+                  <span className="text-sm font-semibold truncate">
+                    {cartCount > 0
+                      ? 'Ver mi pedido'
+                      : `Pedidos enviados (${tableOrders.length})`}
+                  </span>
+                </div>
+                <span className="flex items-center gap-1.5 text-sm font-bold tabular-nums shrink-0">
+                  {cartCount > 0
+                    ? formatARS(cartTotal)
+                    : formatARS(tableState?.currentTotal ?? 0)}
+                  <ShoppingBag className="size-4 opacity-90" />
+                </span>
+              </motion.button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* Toast discreto de confirmación */}
-      {toast && (
-        <div
-          role="status"
-          className="fixed top-4 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] rounded-full bg-foreground text-background px-4 py-2 text-xs font-semibold shadow-lg animate-pop-in"
-        >
-          {toast}
-        </div>
-      )}
+      <div className="pointer-events-none fixed inset-x-0 top-4 z-50 mx-auto flex max-w-[480px] justify-center px-4">
+        <AnimatePresence mode="wait">
+          {toast && (
+            <motion.div
+              key={toast}
+              role="status"
+              initial={{ opacity: 0, y: -14, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.96 }}
+              transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+              className="pointer-events-auto max-w-full rounded-full bg-foreground text-background px-4 py-2 text-xs font-semibold shadow-lg text-center"
+            >
+              {toast}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* Modales y Drawers */}
       <ProductModal

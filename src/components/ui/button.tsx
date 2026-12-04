@@ -1,20 +1,24 @@
 import { cva, type VariantProps } from 'class-variance-authority'
+import { motion, type HTMLMotionProps } from 'motion/react'
 import { cn } from '@/lib/utils'
 
 const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-semibold transition-all duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-ring-offset disabled:pointer-events-none disabled:opacity-50 active:scale-[0.98]',
+  'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-semibold transition-[color,background-color,border-color,opacity,box-shadow] duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-ring-offset disabled:pointer-events-none disabled:opacity-50',
   {
     variants: {
       variant: {
-        default: 'bg-primary text-primary-foreground hover:opacity-92',
-        secondary: 'bg-secondary text-secondary-foreground hover:opacity-92',
-        accent: 'bg-accent text-accent-foreground hover:opacity-92',
+        default:
+          'bg-primary text-primary-foreground shadow-xs hover:opacity-92 hover:shadow-sm',
+        secondary:
+          'bg-secondary text-secondary-foreground shadow-xs hover:opacity-92 hover:shadow-sm',
+        accent:
+          'bg-accent text-accent-foreground shadow-xs hover:opacity-92 hover:shadow-sm',
         outline:
-          'border border-border bg-card text-foreground hover:bg-subtle',
+          'border border-border bg-card text-foreground hover:bg-subtle hover:border-border',
         subtle: 'bg-subtle text-foreground hover:bg-border/70',
         ghost: 'text-foreground hover:bg-subtle',
         destructive:
-          'bg-destructive text-destructive-foreground hover:opacity-92',
+          'bg-destructive text-destructive-foreground shadow-xs hover:opacity-92 hover:shadow-sm',
       },
       size: {
         sm: 'h-9 px-3 text-xs rounded-md',
@@ -42,14 +46,23 @@ export function Button({
   size,
   ref,
   type = 'button',
+  disabled,
   ...props
 }: ButtonProps) {
+  const motionProps = props as Omit<
+    HTMLMotionProps<'button'>,
+    'ref' | 'type' | 'className' | 'disabled'
+  >
+
   return (
-    <button
+    <motion.button
       ref={ref}
       type={type}
+      disabled={disabled}
+      whileTap={disabled ? undefined : { scale: 0.96 }}
+      transition={{ type: 'spring', stiffness: 520, damping: 32, mass: 0.6 }}
       className={cn(buttonVariants({ variant, size, className }))}
-      {...props}
+      {...motionProps}
     />
   )
 }
