@@ -20,6 +20,7 @@ export default defineConfig({
         id: '7baa1a83-5d16-4526-a5b2-8423866599b8',
         name: 'sistemascafeterias-db',
       }),
+      RESEND_API_KEY: bindings.secret(),
     },
   },
 })

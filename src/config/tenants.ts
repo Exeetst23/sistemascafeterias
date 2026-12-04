@@ -62,6 +62,7 @@ export const TENANTS: Record<string, TenantConfig> = {
     heroImageUrl:
       'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1200&q=80',
     tableCount: 10,
+    adminPin: '2026',
     // Paleta extraída de la identidad real de @bohemia_cafe_:
     // sillones verde botella, monograma "B" kraft tostado, sillas mostaza y paredes claras.
     theme: {
@@ -92,6 +93,26 @@ export const TENANTS: Record<string, TenantConfig> = {
       pointsPerOrder: 20,
       welcomeCouponCode: 'BOHEMIA15',
       welcomeCouponBenefit: '15% off en tu próxima merienda',
+      rewards: [
+        {
+          id: 'reward-cookie',
+          title: 'Cookie de Chocolate y Nuez',
+          pointsCost: 30,
+          description: 'Cookie tibia artesanal de Sucré Salé',
+        },
+        {
+          id: 'reward-flat-white',
+          title: 'Flat White / Café de Especialidad',
+          pointsCost: 50,
+          description: 'Espresso doble de especialidad a elección',
+        },
+        {
+          id: 'reward-brunch',
+          title: 'Desayuno Bohemia Completo',
+          pointsCost: 100,
+          description: 'Café de especialidad, tostón o bowl y jugo natural',
+        },
+      ],
     },
     menu: [
       {
@@ -292,6 +313,7 @@ export const TENANTS: Record<string, TenantConfig> = {
     heroImageUrl:
       'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1200&q=80',
     tableCount: 8,
+    adminPin: '1234',
     theme: {
       brandPrimary: 'oklch(34% 0.082 252)',
       brandPrimaryForeground: 'oklch(98% 0.005 240)',
@@ -320,6 +342,26 @@ export const TENANTS: Record<string, TenantConfig> = {
       pointsPerOrder: 20,
       welcomeCouponCode: 'ORIGEN15',
       welcomeCouponBenefit: '15% off en bolsa de café en grano',
+      rewards: [
+        {
+          id: 'reward-origen-cookie',
+          title: 'Cookie de Avellanas',
+          pointsCost: 30,
+          description: 'Chocolate al 70% y avellanas tostadas con sal marina',
+        },
+        {
+          id: 'reward-origen-v60',
+          title: 'Filtrado V60 Colombia',
+          pointsCost: 50,
+          description: 'Tueste claro de especialidad recién filtrado',
+        },
+        {
+          id: 'reward-origen-brunch',
+          title: 'Desayuno Origen Completo',
+          pointsCost: 100,
+          description: 'Filtrado V60, focaccia con palta y prensado cítrico',
+        },
+      ],
     },
     menu: [
       {

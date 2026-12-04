@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Gift,
   LayoutGrid,
+  Lock,
   QrCode,
   Receipt,
   RotateCcw,
@@ -18,12 +19,14 @@ import {
 } from 'lucide-react'
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react'
 import { TenantLogo } from '@/components/TenantLogo'
+import { AdminLockScreen } from '@/components/admin/AdminLockScreen'
 import { AiAnalystPanel } from '@/components/admin/AiAnalystPanel'
 import { ClubCrmPanel } from '@/components/admin/ClubCrmPanel'
 import { TableQRModal } from '@/components/admin/TableQRModal'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { resolveTenant } from '@/config/tenants'
 import { useTenantRealtime } from '@/hooks/useTenantRealtime'
 import { playSoftChime } from '@/lib/sound'
 import { cn, formatARS, formatClock, formatTimeAgo } from '@/lib/utils'
@@ -102,31 +105,56 @@ const TAP_SPRING = { type: 'spring' as const, stiffness: 520, damping: 30 }
 
 export function AdminDashboardPage() {
   const { tenantId } = useParams()
+  const resolvedTenant = resolveTenant(tenantId)
   const prefersReducedMotion = useReducedMotion()
+  const [pinSession, setPinSession] = useState<{ tenantId: string; pin: string | null }>(
+    () => ({
+      tenantId: resolvedTenant.id,
+      pin: realtimeStore.getStoredAdminPin(resolvedTenant.id),
+    })
+  )
   const [soundEnabled, setSoundEnabled] = useState(true)
   const [liveBanner, setLiveBanner] = useState<LiveAlert | null>(null)
   const [activeTab, setActiveTab] = useState<AdminTab>('salon')
   const [qrTableNumber, setQrTableNumber] = useState<number | null>(null)
   const [orderFilter, setOrderFilter] = useState<'active' | 'all'>('all')
 
+  const adminPin =
+    pinSession.tenantId === resolvedTenant.id
+      ? pinSession.pin
+      : realtimeStore.getStoredAdminPin(resolvedTenant.id)
+
+  useEffect(() => {
+    setPinSession({
+      tenantId: resolvedTenant.id,
+      pin: realtimeStore.getStoredAdminPin(resolvedTenant.id),
+    })
+    setLiveBanner(null)
+    setQrTableNumber(null)
+  }, [resolvedTenant.id])
+
   const handleIncomingAlert = useCallback(
     (alert: LiveAlert) => {
+      if (!adminPin) return
       setLiveBanner(alert)
       if (soundEnabled && alert.type !== 'club') {
         playSoftChime(alert.type)
       }
     },
-    [soundEnabled]
+    [adminPin, soundEnabled]
   )
 
   const { tenant, state, syncMode } = useTenantRealtime(tenantId, {
     onIncomingAlert: handleIncomingAlert,
     pollIntervalMs: 2500,
+    adminPin,
   })
 
   useEffect(() => {
-    document.title = `${tenant.name} · Panel Caja y Salón`
-  }, [tenant.name])
+    document.title = adminPin
+      ? `${tenant.name} · Panel Caja y Salón`
+      : `${tenant.name} · Acceso Caja y Salón`
+  }, [tenant.name, adminPin])
 
   const tablesList = useMemo(
     () =>
@@ -162,6 +190,22 @@ export function AdminDashboardPage() {
     const next = !soundEnabled
     setSoundEnabled(next)
     if (next) playSoftChime('order')
+  }
+
+  const handleLockPanel = () => {
+    realtimeStore.clearAdminPin(tenant.id)
+    setPinSession({ tenantId: tenant.id, pin: null })
+    setLiveBanner(null)
+    setQrTableNumber(null)
+  }
+
+  if (!adminPin) {
+    return (
+      <AdminLockScreen
+        tenant={tenant}
+        onUnlocked={(pin) => setPinSession({ tenantId: tenant.id, pin })}
+      />
+    )
   }
 
   return (
@@ -232,6 +276,18 @@ export function AdminDashboardPage() {
             >
               <RotateCcw className="size-4" />
               <span className="hidden lg:inline">Reiniciar demo</span>
+            </Button>
+
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="lock-admin-panel"
+              onClick={handleLockPanel}
+              title="Bloquear panel con PIN"
+              aria-label="Bloquear panel"
+            >
+              <Lock className="size-4 text-muted-foreground" />
+              <span className="hidden sm:inline">Bloquear panel</span>
             </Button>
 
             <Link
@@ -874,11 +930,17 @@ export function AdminDashboardPage() {
                       ) : (
                         visibleOrders.map((order) => {
                           const statusMeta = ORDER_STATUS_META[order.status]
+                          const isClubRedemption =
+                            Boolean(order.isRewardRedemption) ||
+                            order.total === 0 ||
+                            order.items.some((i) => i.name.includes('CANJE CLUB'))
+
                           return (
                             <motion.div
                               key={order.id}
                               layout
                               data-testid={`order-card-${order.id}`}
+                              data-reward-redemption={isClubRedemption ? 'true' : undefined}
                               initial={{ opacity: 0, y: -12, scale: 0.98 }}
                               animate={{ opacity: 1, y: 0, scale: 1 }}
                               exit={{ opacity: 0, scale: 0.96, transition: { duration: 0.15 } }}
@@ -890,18 +952,36 @@ export function AdminDashboardPage() {
                               }}
                               className={cn(
                                 'rounded-xl border border-border bg-card text-card-foreground p-4 space-y-3 transition-colors duration-200',
-                                order.status === 'new' && 'border-primary/45 bg-primary-soft/35',
-                                order.status === 'preparing' &&
-                                  'border-status-waiter/45 bg-waiter-soft/20',
-                                order.status === 'delivered' && 'border-border/80 bg-subtle/35'
+                                isClubRedemption
+                                  ? order.status === 'delivered'
+                                    ? 'border-accent/65 bg-accent-soft/30'
+                                    : 'border-2 border-accent bg-accent-soft/55 shadow-xs'
+                                  : [
+                                      order.status === 'new' &&
+                                        'border-primary/45 bg-primary-soft/35',
+                                      order.status === 'preparing' &&
+                                        'border-status-waiter/45 bg-waiter-soft/20',
+                                      order.status === 'delivered' &&
+                                        'border-border/80 bg-subtle/35',
+                                    ]
                               )}
                             >
                               <div className="flex items-start justify-between gap-2">
                                 <div className="space-y-0.5">
-                                  <div className="flex items-center gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
                                     <span className="rounded-md bg-primary text-primary-foreground px-2 py-0.5 text-xs font-bold">
                                       Mesa {order.tableNumber}
                                     </span>
+                                    {isClubRedemption && (
+                                      <Badge
+                                        variant="accent"
+                                        data-testid={`order-club-badge-${order.id}`}
+                                        className="border border-accent/70 bg-accent text-accent-foreground font-bold"
+                                      >
+                                        <Gift className="size-3" />
+                                        Canje Club · $0
+                                      </Badge>
+                                    )}
                                     <span className="text-xs font-semibold text-foreground">
                                       {order.id}
                                     </span>
@@ -950,16 +1030,37 @@ export function AdminDashboardPage() {
                                       )}
                                     </div>
                                     <span className="text-xs font-semibold tabular-nums text-muted-foreground shrink-0">
-                                      {formatARS(item.unitPrice * item.quantity)}
+                                      {isClubRedemption && item.unitPrice * item.quantity === 0
+                                        ? 'Premio · $0'
+                                        : formatARS(item.unitPrice * item.quantity)}
                                     </span>
                                   </li>
                                 ))}
                               </ul>
 
                               <div className="flex items-center justify-between gap-3">
-                                <span className="text-base font-bold tabular-nums text-foreground">
-                                  {formatARS(order.total)}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={cn(
+                                      'text-base font-bold tabular-nums',
+                                      isClubRedemption ? 'text-accent-foreground' : 'text-foreground'
+                                    )}
+                                  >
+                                    {formatARS(order.total)}
+                                  </span>
+                                  {isClubRedemption ? (
+                                    <span className="text-xs font-semibold text-accent-foreground/80">
+                                      Premio del Club · Sin cargo
+                                    </span>
+                                  ) : (
+                                    order.pointsEarned != null &&
+                                    order.pointsEarned > 0 && (
+                                      <Badge variant="default" className="text-[11px]">
+                                        +{order.pointsEarned} pts
+                                      </Badge>
+                                    )
+                                  )}
+                                </div>
 
                                 {statusMeta.next ? (
                                   <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>

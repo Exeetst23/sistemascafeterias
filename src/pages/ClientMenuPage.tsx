@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
+import confetti from 'canvas-confetti'
 import {
   AnimatePresence,
   LayoutGroup,
@@ -34,6 +35,8 @@ import { cn, formatARS } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
 import type {
   CartItem,
+  ClubMember,
+  ClubSession,
   MenuCategoryId,
   MenuItem,
   PaymentMethod,
@@ -43,6 +46,29 @@ const WAITER_COOLDOWN_SECONDS = 30
 const CATEGORY_PILL_SPRING = { type: 'spring' as const, stiffness: 460, damping: 34 }
 const TACTILE_SPRING = { type: 'spring' as const, stiffness: 520, damping: 32, mass: 0.65 }
 const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1]
+const BOHEMIA_CONFETTI_COLORS = ['#1C4A3B', '#C8922A', '#9A7B5C', '#FAF7F2']
+
+function launchOrderPointsConfetti() {
+  if (typeof window === 'undefined') return
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+
+  try {
+    void confetti({
+      particleCount: 36,
+      spread: 58,
+      startVelocity: 26,
+      gravity: 0.95,
+      scalar: 0.84,
+      ticks: 150,
+      origin: { x: 0.5, y: 0.72 },
+      colors: BOHEMIA_CONFETTI_COLORS,
+      disableForReducedMotion: true,
+      zIndex: 70,
+    })
+  } catch {
+    // Ignorar en entornos sin canvas 2D disponible
+  }
+}
 
 export function ClientMenuPage() {
   const { tenantId } = useParams()
@@ -74,20 +100,44 @@ export function ClientMenuPage() {
   const [toast, setToast] = useState<string | null>(null)
 
   const [cartBarScope, animateCartBar] = useAnimate()
+  const isSubmittingOrderRef = useRef(false)
+  const clubSessionVersionRef = useRef(0)
 
-  const memberStorageKey = `club_member_id_${tenant.id}`
-  const [memberId, setMemberId] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem(memberStorageKey)
-    } catch {
-      return null
-    }
-  })
-
-  const currentMember = useMemo(
-    () => state.clubMembers.find((m) => m.id === memberId) ?? null,
-    [state.clubMembers, memberId]
+  const [clubSession, setClubSession] = useState<ClubSession | null>(() =>
+    realtimeStore.getStoredClubSession(tenant.id)
   )
+
+  const currentMember = clubSession?.member ?? null
+
+  useEffect(() => {
+    let cancelled = false
+    const version = ++clubSessionVersionRef.current
+    setClubSession(realtimeStore.getStoredClubSession(tenant.id))
+
+    void realtimeStore.restoreClubSession(tenant.id).then((restored) => {
+      if (!cancelled && clubSessionVersionRef.current === version) {
+        setClubSession(restored)
+      }
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [tenant.id])
+
+  useEffect(() => {
+    if (!clubOpen || !realtimeStore.getStoredClubSession(tenant.id)) return
+    let cancelled = false
+    const version = clubSessionVersionRef.current
+    void realtimeStore.restoreClubSession(tenant.id).then((restored) => {
+      if (!cancelled && clubSessionVersionRef.current === version) {
+        setClubSession(restored)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [clubOpen, tenant.id])
 
   useEffect(() => {
     document.title = `${tenant.name} · Mesa ${tableNumber}`
@@ -239,20 +289,44 @@ export function ClientMenuPage() {
     setCart((prev) => prev.filter((item) => item.cartKey !== cartKey))
   }
 
-  const handleSubmitOrder = (customerName?: string) => {
-    if (cart.length === 0) return
-    realtimeStore.submitOrder(
-      tenant.id,
-      tableNumber,
-      cart,
-      customerName || currentMember?.name
-    )
-    if (currentMember) {
-      realtimeStore.addClubPoints(tenant.id, currentMember.id, tenant.club.pointsPerOrder)
-    }
+  const handleSubmitOrder = async (customerName?: string) => {
+    if (cart.length === 0 || isSubmittingOrderRef.current) return
+    isSubmittingOrderRef.current = true
+    const itemsToSubmit = cart
     setCart([])
     setCartOpen(false)
-    setToast(`Pedido enviado a barra · Mesa ${tableNumber}`)
+
+    try {
+      const result = await realtimeStore.submitOrder(
+        tenant.id,
+        tableNumber,
+        itemsToSubmit,
+        customerName || currentMember?.name
+      )
+
+      if (result.member) {
+        clubSessionVersionRef.current += 1
+        const freshMember = result.member
+        setClubSession((prev) =>
+          prev
+            ? { ...prev, member: freshMember }
+            : realtimeStore.getStoredClubSession(tenant.id)
+        )
+      }
+
+      if (result.pointsEarned && result.pointsEarned > 0) {
+        setToast(
+          `Pedido enviado · ¡Sumaste +${result.pointsEarned} pts en ${tenant.club.name}!`
+        )
+        if (!prefersReducedMotion) {
+          launchOrderPointsConfetti()
+        }
+      } else {
+        setToast(`Pedido enviado a barra · Mesa ${tableNumber}`)
+      }
+    } finally {
+      isSubmittingOrderRef.current = false
+    }
   }
 
   const handleCallWaiter = () => {
@@ -268,15 +342,30 @@ export function ClientMenuPage() {
     setToast(`Cuenta solicitada · Mesa ${tableNumber}`)
   }
 
-  const handleJoinClub = (name: string, whatsapp: string) => {
-    const registered = realtimeStore.registerClubMember(tenant.id, name, whatsapp)
-    setMemberId(registered.id)
-    try {
-      localStorage.setItem(memberStorageKey, registered.id)
-    } catch {
-      // Ignorar
-    }
-    setToast(`¡Bienvenido a ${tenant.club.name}, ${registered.name}!`)
+  const handleClubAuthenticated = (session: ClubSession) => {
+    clubSessionVersionRef.current += 1
+    setClubSession(session)
+    setToast(`¡Bienvenido a ${tenant.club.name}, ${session.member.name}!`)
+  }
+
+  const handleClubMemberUpdated = (updatedMember: ClubMember) => {
+    clubSessionVersionRef.current += 1
+    setClubSession((prev) =>
+      prev
+        ? { ...prev, member: updatedMember }
+        : realtimeStore.getStoredClubSession(tenant.id)
+    )
+  }
+
+  const handleClubLogout = () => {
+    clubSessionVersionRef.current += 1
+    realtimeStore.logoutClubSession(tenant.id)
+    setClubSession(null)
+    setToast(`Cerraste sesión de ${tenant.club.name}`)
+  }
+
+  const handleRewardRedeemed = (rewardTitle: string) => {
+    setToast(`¡Canje enviado a barra para la Mesa ${tableNumber}! · ${rewardTitle}`)
   }
 
   const handleSelectTable = (num: number) => {
@@ -768,8 +857,8 @@ export function ClientMenuPage() {
                 </h2>
                 <p className="text-xs text-muted-foreground leading-relaxed">
                   {currentMember
-                    ? `Tenés ${currentMember.points} puntos acumulados. Mostrá tu tarjeta en caja cuando quieras canjear.`
-                    : `Sumate en 10 segundos y recibí ${tenant.club.welcomeCouponBenefit}.`}
+                    ? `Tenés ${currentMember.points} puntos acumulados. Sumás 1 pt cada $1.000 y podés canjear premios directo desde tu tarjeta.`
+                    : `Verificá tu email en 2 pasos, sumá puntos en cada pedido y recibí ${tenant.club.welcomeCouponBenefit}.`}
                 </p>
               </div>
               <div className="size-11 rounded-full bg-accent-soft text-foreground flex items-center justify-center shrink-0">
@@ -781,7 +870,7 @@ export function ClientMenuPage() {
               className="w-full"
               onClick={() => setClubOpen(true)}
             >
-              {currentMember ? 'Ver mi tarjeta de puntos' : `Sumarme a ${tenant.club.name}`}
+              {currentMember ? 'Ver mi tarjeta y premios' : `Sumarme a ${tenant.club.name}`}
             </Button>
           </section>
 
@@ -905,9 +994,13 @@ export function ClientMenuPage() {
       <ClubBohemiaModal
         open={clubOpen}
         tenant={tenant}
+        tableNumber={tableNumber}
         member={currentMember}
         onClose={() => setClubOpen(false)}
-        onJoin={handleJoinClub}
+        onAuthenticated={handleClubAuthenticated}
+        onMemberUpdated={handleClubMemberUpdated}
+        onLogout={handleClubLogout}
+        onRewardRedeemed={handleRewardRedeemed}
       />
     </div>
   )

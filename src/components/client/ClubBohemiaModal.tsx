@@ -1,33 +1,54 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import confetti from 'canvas-confetti'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { Check, Coffee, Copy, Gift, Sparkles, X } from 'lucide-react'
+import {
+  ArrowLeft,
+  BadgeCheck,
+  Check,
+  CheckCircle2,
+  Coffee,
+  Copy,
+  Gift,
+  Loader2,
+  LogOut,
+  Mail,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react'
 import { TenantLogo } from '@/components/TenantLogo'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import type { ClubMember, TenantConfig } from '@/types/domain'
+import { realtimeStore } from '@/services/realtimeStore'
+import type { ClubMember, ClubReward, ClubSession, TenantConfig } from '@/types/domain'
 
 interface ClubBohemiaModalProps {
   open: boolean
   tenant: TenantConfig
+  tableNumber: number
   member: ClubMember | null
   onClose: () => void
-  onJoin: (name: string, whatsapp: string) => void
+  onAuthenticated: (session: ClubSession) => void
+  onMemberUpdated: (member: ClubMember) => void
+  onLogout: () => void
+  onRewardRedeemed?: (rewardTitle: string) => void
 }
 
 const BOHEMIA_CONFETTI_COLORS = ['#1C4A3B', '#C8922A', '#9A7B5C', '#FAF7F2']
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 
-function launchWelcomeConfetti() {
+function launchBohemiaConfetti(particleCount = 54) {
   if (typeof window === 'undefined') return
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
 
   try {
     void confetti({
-      particleCount: 54,
-      spread: 68,
-      startVelocity: 32,
+      particleCount,
+      spread: particleCount >= 45 ? 68 : 54,
+      startVelocity: particleCount >= 45 ? 32 : 26,
       gravity: 0.95,
-      scalar: 0.9,
+      scalar: particleCount >= 45 ? 0.9 : 0.82,
       ticks: 165,
       origin: { x: 0.5, y: 0.6 },
       colors: BOHEMIA_CONFETTI_COLORS,
@@ -42,16 +63,42 @@ function launchWelcomeConfetti() {
 export function ClubBohemiaModal({
   open,
   tenant,
+  tableNumber,
   member,
   onClose,
-  onJoin,
+  onAuthenticated,
+  onMemberUpdated,
+  onLogout,
+  onRewardRedeemed,
 }: ClubBohemiaModalProps) {
   const prefersReducedMotion = useReducedMotion()
-  const [name, setName] = useState('')
-  const [whatsapp, setWhatsapp] = useState('')
-  const [error, setError] = useState('')
-  const [copied, setCopied] = useState(false)
 
+  // Estado del flujo 2FA (Step 1: request -> Step 2: verify)
+  const [step, setStep] = useState<'request' | 'verify'>('request')
+  const [name, setName] = useState('')
+  const [email, setEmail] = useState('')
+  const [whatsapp, setWhatsapp] = useState('')
+  const [otpCode, setOtpCode] = useState('')
+  const [demoCode, setDemoCode] = useState<string | null>(null)
+  const [sending, setSending] = useState(false)
+  const [resending, setResending] = useState(false)
+  const [verifying, setVerifying] = useState(false)
+  const [error, setError] = useState('')
+  const [infoMessage, setInfoMessage] = useState('')
+
+  // Estado de vista VIP (cupón y canje de premios)
+  const [copied, setCopied] = useState(false)
+  const [redeemingRewardId, setRedeemingRewardId] = useState<string | null>(null)
+  const [redeemSuccess, setRedeemSuccess] = useState<{
+    rewardTitle: string
+    pointsCost: number
+  } | null>(null)
+  const [redeemError, setRedeemError] = useState('')
+
+  const otpInputRef = useRef<HTMLInputElement>(null)
+  const prevMemberRef = useRef<ClubMember | null>(member)
+
+  // Cerrar con Escape
   useEffect(() => {
     if (!open) return
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -61,25 +108,177 @@ export function ClubBohemiaModal({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [open, onClose])
 
-  const handleSubmit = (e: React.FormEvent) => {
+  // Si el usuario cierra sesión, reiniciar estado del flujo 2FA
+  useEffect(() => {
+    if (prevMemberRef.current && !member) {
+      setStep('request')
+      setOtpCode('')
+      setDemoCode(null)
+      setError('')
+      setInfoMessage('')
+      setRedeemSuccess(null)
+      setRedeemError('')
+    }
+    prevMemberRef.current = member
+  }, [member])
+
+  // Limpiar avisos transitorios al cerrar el modal
+  useEffect(() => {
+    if (!open) {
+      setRedeemSuccess(null)
+      setRedeemError('')
+      setInfoMessage('')
+    }
+  }, [open])
+
+  // Enfocar el campo de código al pasar al paso 2
+  useEffect(() => {
+    if (open && !member && step === 'verify') {
+      const timer = window.setTimeout(() => {
+        otpInputRef.current?.focus()
+      }, 120)
+      return () => window.clearTimeout(timer)
+    }
+  }, [open, member, step])
+
+  const normalizedEmail = email.trim().toLowerCase()
+
+  const handleRequestOtp = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (name.trim().length < 2) {
+    if (sending) return
+
+    const cleanName = name.trim()
+    if (cleanName.length < 2) {
       setError('Escribí tu nombre para activar la tarjeta.')
       return
     }
-    if (whatsapp.replace(/\D/g, '').length < 8) {
-      setError('Ingresá un número de WhatsApp válido (con código de área).')
+    if (!EMAIL_REGEX.test(normalizedEmail)) {
+      setError('Ingresá un correo electrónico válido.')
       return
     }
+
     setError('')
-    onJoin(name.trim(), whatsapp.trim())
-    launchWelcomeConfetti()
+    setInfoMessage('')
+    setSending(true)
+
+    try {
+      const result = await realtimeStore.sendClubOtp(tenant.id, {
+        name: cleanName,
+        email: normalizedEmail,
+        whatsapp: whatsapp.trim() || undefined,
+      })
+
+      if (!result.ok) {
+        setError(result.error || 'No pudimos enviar el código. Intentá nuevamente.')
+        return
+      }
+
+      setDemoCode(!result.sent && result.demoCode ? result.demoCode : null)
+      setOtpCode('')
+      setStep('verify')
+    } catch {
+      setError('Error de conexión al enviar el código. Intentá de nuevo.')
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const handleResendOtp = async () => {
+    if (resending || verifying) return
+    setError('')
+    setInfoMessage('')
+    setResending(true)
+
+    try {
+      const result = await realtimeStore.sendClubOtp(tenant.id, {
+        name: name.trim(),
+        email: normalizedEmail,
+        whatsapp: whatsapp.trim() || undefined,
+      })
+
+      if (!result.ok) {
+        setError(result.error || 'No pudimos reenviar el código.')
+        return
+      }
+
+      setDemoCode(!result.sent && result.demoCode ? result.demoCode : null)
+      setOtpCode('')
+      setInfoMessage('Enviamos un código nuevo a tu correo.')
+    } catch {
+      setError('Error de conexión al reenviar el código.')
+    } finally {
+      setResending(false)
+    }
+  }
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (verifying) return
+
+    const cleanCode = otpCode.replace(/\D/g, '')
+    if (cleanCode.length !== 6) {
+      setError('Ingresá el código completo de 6 dígitos.')
+      return
+    }
+
+    setError('')
+    setInfoMessage('')
+    setVerifying(true)
+
+    try {
+      const result = await realtimeStore.verifyClubOtp(tenant.id, normalizedEmail, cleanCode)
+
+      if (!result.ok || !result.member || !result.sessionToken) {
+        setError(result.error || 'El código ingresado es incorrecto o venció.')
+        return
+      }
+
+      launchBohemiaConfetti(54)
+      onAuthenticated({
+        member: result.member,
+        sessionToken: result.sessionToken,
+      })
+    } catch {
+      setError('No pudimos verificar el código. Intentá nuevamente.')
+    } finally {
+      setVerifying(false)
+    }
   }
 
   const handleCopyCoupon = () => {
-    navigator.clipboard?.writeText(tenant.club.welcomeCouponCode).catch(() => {})
+    const codeToCopy = member?.coupon || tenant.club.welcomeCouponCode
+    navigator.clipboard?.writeText(codeToCopy).catch(() => {})
     setCopied(true)
     window.setTimeout(() => setCopied(false), 2000)
+  }
+
+  const handleRedeemReward = async (reward: ClubReward) => {
+    if (!member || redeemingRewardId) return
+    if (member.points < reward.pointsCost) return
+
+    setRedeemError('')
+    setRedeemSuccess(null)
+    setRedeemingRewardId(reward.id)
+
+    try {
+      const res = await realtimeStore.redeemClubReward(tenant.id, reward.id, tableNumber)
+      if (!res.ok || !res.member) {
+        setRedeemError(res.error || 'No se pudo completar el canje. Intentá de nuevo.')
+        return
+      }
+
+      onMemberUpdated(res.member)
+      launchBohemiaConfetti(34)
+      setRedeemSuccess({
+        rewardTitle: reward.title,
+        pointsCost: reward.pointsCost,
+      })
+      onRewardRedeemed?.(reward.title)
+    } catch {
+      setRedeemError('Error de conexión al procesar el canje.')
+    } finally {
+      setRedeemingRewardId(null)
+    }
   }
 
   const required = tenant.club.pointsRequired
@@ -88,6 +287,8 @@ export function ClubBohemiaModal({
   const remainingPts = Math.max(0, required - currentPts)
   const totalStamps = 5
   const filledStamps = Math.min(totalStamps, Math.floor((currentPts / required) * totalStamps))
+  const couponCode = member?.coupon || tenant.club.welcomeCouponCode
+  const viewKey = member ? 'vip' : step
 
   return (
     <AnimatePresence>
@@ -115,20 +316,27 @@ export function ClubBohemiaModal({
               transition: { duration: 0.16, ease: [0.4, 0, 1, 1] },
             }}
             transition={{ type: 'spring', stiffness: 400, damping: 34 }}
-            className="w-full max-w-md max-h-[92dvh] overflow-y-auto overflow-x-hidden rounded-t-2xl sm:rounded-2xl bg-card border border-border shadow-2xl"
+            className="w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden rounded-t-2xl sm:rounded-2xl bg-card border border-border shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex justify-center pt-2.5 pb-0.5 sm:hidden" aria-hidden="true">
+            {/* Drag handle móvil */}
+            <div className="flex justify-center pt-2.5 pb-0.5 sm:hidden shrink-0" aria-hidden="true">
               <span className="h-1 w-10 rounded-full bg-border" />
             </div>
 
-            <div className="flex items-center justify-between px-5 py-4 border-b border-border">
-              <div>
-                <h2 id="club-modal-title" className="font-editorial text-xl font-semibold">
+            {/* Encabezado fijo del sheet */}
+            <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-border shrink-0">
+              <div className="min-w-0">
+                <h2
+                  id="club-modal-title"
+                  className="font-editorial text-xl font-semibold leading-tight truncate"
+                >
                   {tenant.club.name}
                 </h2>
-                <p className="text-xs text-muted-foreground">
-                  Sumá puntos en cada visita y canjeá café o pastelería
+                <p className="text-xs text-muted-foreground truncate">
+                  {member
+                    ? 'Sumás 1 pt cada $1.000 y canjeás directo a tu mesa'
+                    : 'Verificá tu email para sumar puntos y canjear premios'}
                 </p>
               </div>
               <motion.button
@@ -137,51 +345,79 @@ export function ClubBohemiaModal({
                 transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                 onClick={onClose}
                 aria-label="Cerrar club"
-                className="size-9 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
+                className="size-9 shrink-0 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
               >
                 <X className="size-4" />
               </motion.button>
             </div>
 
-            <div className="p-5">
+            {/* Cuerpo scrollable */}
+            <div className="flex-1 overflow-y-auto overflow-x-hidden p-5 pb-safe">
               <AnimatePresence mode="wait" initial={false}>
-                {!member ? (
+                {viewKey === 'request' && (
                   <motion.form
-                    key="club-join-form"
-                    initial={{ opacity: 0, y: 8 }}
+                    key="club-step-request"
+                    initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -8, transition: { duration: 0.14 } }}
+                    exit={{ opacity: 0, y: -10, transition: { duration: 0.14 } }}
                     transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                    onSubmit={handleSubmit}
+                    onSubmit={handleRequestOtp}
+                    noValidate
                     className="space-y-4"
                   >
                     <div className="rounded-xl bg-primary-soft border border-primary/15 p-4 space-y-1.5">
                       <p className="text-sm font-semibold text-primary flex items-center gap-1.5">
-                        <Gift className="size-4" />
-                        Regalo inmediato al sumarte
+                        <Gift className="size-4 shrink-0" />
+                        Regalo inmediato y puntos automáticos
                       </p>
                       <p className="text-xs text-foreground leading-relaxed">
-                        Activás tus primeros <strong>{tenant.club.pointsPerOrder} puntos</strong> y un cupón de{' '}
-                        <strong>{tenant.club.welcomeCouponBenefit}</strong> en 10 segundos.
+                        Activás tus primeros <strong>{tenant.club.pointsPerOrder} puntos</strong>,
+                        un cupón de <strong>{tenant.club.welcomeCouponBenefit}</strong> y sumás{' '}
+                        <strong>1 punto cada $1.000</strong> en cada pedido.
                       </p>
                     </div>
 
                     <div className="space-y-1.5">
                       <label htmlFor="club-name" className="text-xs font-semibold text-foreground">
-                        Tu nombre
+                        Nombre
                       </label>
                       <Input
                         id="club-name"
+                        required
                         value={name}
-                        onChange={(e) => setName(e.target.value)}
+                        onChange={(e) => {
+                          setName(e.target.value)
+                          if (error) setError('')
+                        }}
                         placeholder="Ej: Martina Gómez"
                         autoComplete="name"
+                        disabled={sending}
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="club-email" className="text-xs font-semibold text-foreground">
+                        Email
+                      </label>
+                      <Input
+                        id="club-email"
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => {
+                          setEmail(e.target.value)
+                          if (error) setError('')
+                        }}
+                        placeholder="Ej: martina@gmail.com"
+                        autoComplete="email"
+                        disabled={sending}
                       />
                     </div>
 
                     <div className="space-y-1.5">
                       <label htmlFor="club-wa" className="text-xs font-semibold text-foreground">
-                        Tu WhatsApp
+                        WhatsApp{' '}
+                        <span className="font-normal text-muted-foreground">(opcional)</span>
                       </label>
                       <Input
                         id="club-wa"
@@ -190,13 +426,14 @@ export function ClubBohemiaModal({
                         onChange={(e) => setWhatsapp(e.target.value)}
                         placeholder="Ej: 3482 554120"
                         autoComplete="tel"
+                        disabled={sending}
                       />
                     </div>
 
                     <AnimatePresence>
                       {error && (
                         <motion.p
-                          key="club-form-error"
+                          key="club-request-error"
                           initial={{ opacity: 0, y: -4 }}
                           animate={{ opacity: 1, y: 0 }}
                           exit={{ opacity: 0, y: -4 }}
@@ -208,16 +445,178 @@ export function ClubBohemiaModal({
                       )}
                     </AnimatePresence>
 
-                    <motion.div
-                      whileTap={{ scale: 0.96 }}
-                      transition={{ type: 'spring', stiffness: 450, damping: 30 }}
-                    >
-                      <Button type="submit" size="lg" className="w-full">
-                        Activar mi tarjeta {tenant.club.name}
-                      </Button>
-                    </motion.div>
+                    <Button type="submit" size="lg" className="w-full" disabled={sending}>
+                      {sending ? (
+                        <>
+                          <Loader2 className="size-4 animate-spin" />
+                          Enviando código...
+                        </>
+                      ) : (
+                        <>
+                          <Mail className="size-4" />
+                          Enviar código por email
+                        </>
+                      )}
+                    </Button>
                   </motion.form>
-                ) : (
+                )}
+
+                {viewKey === 'verify' && (
+                  <motion.form
+                    key="club-step-verify"
+                    initial={{ opacity: 0, x: 18 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: -18, transition: { duration: 0.14 } }}
+                    transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                    onSubmit={handleVerifyOtp}
+                    noValidate
+                    className="space-y-4"
+                  >
+                    <div className="rounded-xl bg-primary-soft border border-primary/15 p-4 flex items-start gap-3">
+                      <span className="size-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center shrink-0 mt-0.5 shadow-xs">
+                        <ShieldCheck className="size-4" />
+                      </span>
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-sm font-semibold text-foreground">
+                          Verificación en 2 pasos
+                        </p>
+                        <p className="text-xs text-muted-foreground leading-relaxed break-words">
+                          Enviamos un código de 6 dígitos a{' '}
+                          <strong className="text-foreground font-semibold break-all">
+                            {normalizedEmail}
+                          </strong>
+                        </p>
+                      </div>
+                    </div>
+
+                    {demoCode && (
+                      <motion.div
+                        initial={{ opacity: 0, y: -6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        className="rounded-xl border border-accent/60 bg-accent-soft px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5"
+                      >
+                        <p className="text-xs text-foreground leading-snug">
+                          Modo Demo sin SMTP: tu código es{' '}
+                          <strong className="font-bold tabular-nums tracking-wider">
+                            {demoCode}
+                          </strong>
+                        </p>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setOtpCode(demoCode)
+                            setError('')
+                            otpInputRef.current?.focus()
+                          }}
+                          className="h-8 bg-card/90 border-accent/50 text-xs shrink-0"
+                        >
+                          Completar código
+                        </Button>
+                      </motion.div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="club-otp"
+                        className="text-xs font-semibold text-foreground block text-center"
+                      >
+                        Código de verificación (6 dígitos)
+                      </label>
+                      <Input
+                        ref={otpInputRef}
+                        id="club-otp"
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        value={otpCode}
+                        onChange={(e) => {
+                          const digits = e.target.value.replace(/\D/g, '').slice(0, 6)
+                          setOtpCode(digits)
+                          if (error) setError('')
+                        }}
+                        placeholder="000000"
+                        disabled={verifying}
+                        className="h-13 text-center text-2xl font-bold tracking-[0.35em] tabular-nums pl-[calc(0.875rem+0.35em)]"
+                      />
+                    </div>
+
+                    <AnimatePresence>
+                      {infoMessage && !error && (
+                        <motion.p
+                          key="club-verify-info"
+                          initial={{ opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          className="text-xs font-medium text-primary text-center"
+                          role="status"
+                        >
+                          {infoMessage}
+                        </motion.p>
+                      )}
+                      {error && (
+                        <motion.p
+                          key="club-verify-error"
+                          initial={{ opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          className="text-xs font-medium text-destructive text-center"
+                          role="alert"
+                        >
+                          {error}
+                        </motion.p>
+                      )}
+                    </AnimatePresence>
+
+                    <Button
+                      type="submit"
+                      size="lg"
+                      className="w-full"
+                      disabled={verifying || otpCode.length !== 6}
+                    >
+                      {verifying ? (
+                        <>
+                          <Loader2 className="size-4 animate-spin" />
+                          Verificando...
+                        </>
+                      ) : (
+                        'Verificar código'
+                      )}
+                    </Button>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStep('request')
+                          setOtpCode('')
+                          setDemoCode(null)
+                          setError('')
+                          setInfoMessage('')
+                        }}
+                        disabled={verifying || resending}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <ArrowLeft className="size-3.5" />
+                        Cambiar email
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleResendOtp}
+                        disabled={verifying || resending}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-primary hover:opacity-80 transition-opacity cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`size-3.5 ${resending ? 'animate-spin' : ''}`} />
+                        {resending ? 'Reenviando...' : 'Reenviar código'}
+                      </button>
+                    </div>
+                  </motion.form>
+                )}
+
+                {viewKey === 'vip' && member && (
                   <motion.div
                     key="club-vip-card-view"
                     initial={{ opacity: 0, y: 12, scale: 0.96 }}
@@ -293,12 +692,14 @@ export function ClubBohemiaModal({
                               <p className="font-editorial text-base font-semibold leading-tight truncate">
                                 {tenant.club.name}
                               </p>
-                              <p className="text-[11px] opacity-80 flex items-center gap-1.5">
+                              <p className="text-[11px] opacity-85 flex items-center gap-1.5">
                                 <span
                                   className="size-1.5 rounded-full bg-accent inline-block shrink-0"
                                   aria-hidden="true"
                                 />
-                                Tarjeta digital de socia/o
+                                {member.verified
+                                  ? 'Cuenta verificada · Socia/o'
+                                  : 'Tarjeta digital de socia/o'}
                               </p>
                             </div>
                           </div>
@@ -308,12 +709,24 @@ export function ClubBohemiaModal({
                         </div>
 
                         <div className="flex items-end justify-between gap-3">
-                          <div className="min-w-0">
+                          <div className="min-w-0 space-y-0.5">
                             <p className="text-[11px] opacity-75">Titular</p>
                             <p className="font-editorial text-xl font-semibold tracking-tight truncate">
                               {member.name}
                             </p>
-                            <p className="text-xs opacity-80 tabular-nums">{member.whatsapp}</p>
+                            {member.email && (
+                              <p className="text-xs opacity-90 flex items-center gap-1 min-w-0">
+                                {member.verified && (
+                                  <BadgeCheck className="size-3.5 text-accent shrink-0" />
+                                )}
+                                <span className="truncate">{member.email}</span>
+                              </p>
+                            )}
+                            {member.whatsapp && (
+                              <p className="text-[11px] opacity-75 tabular-nums truncate">
+                                {member.whatsapp}
+                              </p>
+                            )}
                           </div>
                           <span className="shrink-0 rounded-md border border-white/20 bg-white/10 backdrop-blur-xs px-2 py-0.5 text-[11px] font-medium text-primary-foreground/90">
                             Pase VIP
@@ -322,7 +735,7 @@ export function ClubBohemiaModal({
 
                         <div className="space-y-2.5 pt-1 border-t border-white/15">
                           <div className="flex items-center justify-between text-xs">
-                            <span className="opacity-85">Progreso hacia tu premio</span>
+                            <span className="opacity-85">Progreso hacia premio máximo</span>
                             <span className="font-semibold tabular-nums">
                               {currentPts} / {required} pts
                             </span>
@@ -369,8 +782,8 @@ export function ClubBohemiaModal({
 
                           <p className="text-xs opacity-90">
                             {remainingPts === 0
-                              ? `¡Listo! Ya podés canjear tu ${tenant.club.rewardTitle}.`
-                              : `Te faltan ${remainingPts} pts para tu ${tenant.club.rewardTitle}.`}
+                              ? `¡Alcanzaste los ${required} pts! Podés canjear cualquier premio abajo.`
+                              : `Te faltan ${remainingPts} pts para completar los ${required} pts.`}
                           </p>
                         </div>
                       </div>
@@ -380,7 +793,7 @@ export function ClubBohemiaModal({
                     <motion.div
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: 0.12, duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+                      transition={{ delay: 0.1, duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
                       className="rounded-xl border border-dashed border-secondary/60 bg-background p-4 flex items-center justify-between gap-3"
                     >
                       <div className="space-y-0.5 min-w-0">
@@ -389,32 +802,171 @@ export function ClubBohemiaModal({
                           Cupón de bienvenida activo
                         </p>
                         <p className="text-sm font-bold text-foreground tracking-wide">
-                          {tenant.club.welcomeCouponCode}
+                          {couponCode}
                         </p>
                         <p className="text-xs text-muted-foreground">
                           {tenant.club.welcomeCouponBenefit}
                         </p>
                       </div>
-                      <motion.div
-                        whileTap={{ scale: 0.96 }}
-                        transition={{ type: 'spring', stiffness: 460, damping: 30 }}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={handleCopyCoupon}
                         className="shrink-0"
                       >
-                        <Button variant="outline" size="sm" onClick={handleCopyCoupon}>
-                          {copied ? (
-                            <>
-                              <Check className="size-3.5 text-status-free" />
-                              Copiado
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="size-3.5" />
-                              Copiar
-                            </>
-                          )}
-                        </Button>
-                      </motion.div>
+                        {copied ? (
+                          <>
+                            <Check className="size-3.5 text-status-free" />
+                            Copiado
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="size-3.5" />
+                            Copiar
+                          </>
+                        )}
+                      </Button>
                     </motion.div>
+
+                    {/* Premios canjeables */}
+                    {tenant.club.rewards.length > 0 && (
+                      <motion.section
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ delay: 0.16, duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+                        aria-label="Premios canjeables"
+                        className="space-y-2.5"
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <h3 className="font-editorial text-base font-semibold text-foreground">
+                            Premios canjeables
+                          </h3>
+                          <span className="text-[11px] text-muted-foreground shrink-0">
+                            Entrega en Mesa {tableNumber}
+                          </span>
+                        </div>
+
+                        <AnimatePresence>
+                          {redeemSuccess && (
+                            <motion.div
+                              key="redeem-success-notice"
+                              initial={{ opacity: 0, y: -6, scale: 0.98 }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={{ opacity: 0, y: -6 }}
+                              role="status"
+                              className="rounded-xl border border-status-free/35 bg-free-soft p-3 flex items-start gap-2.5"
+                            >
+                              <CheckCircle2 className="size-4 text-status-free shrink-0 mt-0.5" />
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="text-xs font-semibold text-foreground">
+                                  ¡Canje enviado a barra para la Mesa {tableNumber}!
+                                </p>
+                                <p className="text-[11px] text-muted-foreground">
+                                  {redeemSuccess.rewardTitle} (−{redeemSuccess.pointsCost} pts)
+                                </p>
+                              </div>
+                            </motion.div>
+                          )}
+
+                          {redeemError && (
+                            <motion.p
+                              key="redeem-error-notice"
+                              initial={{ opacity: 0, y: -4 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -4 }}
+                              role="alert"
+                              className="rounded-xl border border-destructive/30 bg-bill-soft px-3 py-2 text-xs font-medium text-destructive"
+                            >
+                              {redeemError}
+                            </motion.p>
+                          )}
+                        </AnimatePresence>
+
+                        <div className="space-y-2.5">
+                          {tenant.club.rewards.map((reward) => {
+                            const canRedeem = currentPts >= reward.pointsCost
+                            const missingPts = Math.max(0, reward.pointsCost - currentPts)
+                            const isRedeeming = redeemingRewardId === reward.id
+
+                            return (
+                              <div
+                                key={reward.id}
+                                className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
+                                  canRedeem
+                                    ? 'border-primary/25 bg-background'
+                                    : 'border-border bg-subtle/40'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2.5">
+                                  <div className="min-w-0 space-y-0.5">
+                                    <p className="text-sm font-semibold text-foreground leading-snug">
+                                      {reward.title}
+                                    </p>
+                                    <p className="text-xs text-muted-foreground leading-relaxed">
+                                      {reward.description}
+                                    </p>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold tabular-nums ${
+                                      canRedeem
+                                        ? 'bg-accent text-accent-foreground'
+                                        : 'bg-subtle text-muted-foreground border border-border'
+                                    }`}
+                                  >
+                                    {reward.pointsCost} pts
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2 pt-0.5">
+                                  <span className="text-[11px] text-muted-foreground tabular-nums">
+                                    {canRedeem
+                                      ? 'Disponible para canjear'
+                                      : `${currentPts} / ${reward.pointsCost} pts`}
+                                  </span>
+
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant={canRedeem ? 'default' : 'subtle'}
+                                    disabled={!canRedeem || redeemingRewardId !== null}
+                                    onClick={() => handleRedeemReward(reward)}
+                                    className="h-8 px-3 text-xs shrink-0"
+                                  >
+                                    {isRedeeming ? (
+                                      <>
+                                        <Loader2 className="size-3.5 animate-spin" />
+                                        Canjeando...
+                                      </>
+                                    ) : canRedeem ? (
+                                      <>
+                                        <Gift className="size-3.5" />
+                                        Canjear
+                                      </>
+                                    ) : (
+                                      `Te faltan ${missingPts} pts`
+                                    )}
+                                  </Button>
+                                </div>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      </motion.section>
+                    )}
+
+                    {/* Cerrar sesión discreto */}
+                    <div className="pt-2 border-t border-border/70 flex justify-center">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={onLogout}
+                        className="text-xs font-medium text-muted-foreground hover:text-destructive hover:bg-bill-soft/60"
+                      >
+                        <LogOut className="size-3.5" />
+                        Cerrar sesión
+                      </Button>
+                    </div>
                   </motion.div>
                 )}
               </AnimatePresence>

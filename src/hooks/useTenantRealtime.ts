@@ -4,9 +4,10 @@ import { applyTenantTheme } from '@/lib/theme'
 import { realtimeStore, type SyncMode } from '@/services/realtimeStore'
 import type { LiveAlert, TenantConfig, TenantRuntimeState } from '@/types/domain'
 
-interface UseTenantRealtimeOptions {
+export interface UseTenantRealtimeOptions {
   onIncomingAlert?: (alert: LiveAlert) => void
   pollIntervalMs?: number
+  adminPin?: string | null
 }
 
 export function useTenantRealtime(
@@ -27,11 +28,15 @@ export function useTenantRealtime(
   const alertCbRef = useRef(options?.onIncomingAlert)
   alertCbRef.current = options?.onIncomingAlert
   const pollIntervalMs = options?.pollIntervalMs ?? 5000
+  const hasAdminPinOption = options !== undefined && 'adminPin' in options
+  const adminPin = options?.adminPin
 
   useEffect(() => {
     applyTenantTheme(tenant)
     setState(realtimeStore.getState(tenant.id))
+  }, [tenant])
 
+  useEffect(() => {
     const unsubscribe = realtimeStore.subscribe(
       tenant.id,
       (nextState, alert, mode) => {
@@ -46,12 +51,15 @@ export function useTenantRealtime(
     let active = true
     const pull = async () => {
       if (!active) return
-      const res = await realtimeStore.syncFromCloud(tenant.id)
+      const res = await realtimeStore.syncFromCloud(
+        tenant.id,
+        hasAdminPinOption ? { adminPin: adminPin ?? null } : undefined
+      )
       if (!active) return
       setSyncMode(res.connected ? 'cloud' : 'local')
     }
 
-    // Sincronización inmediata al montar
+    // Sincronización inmediata al montar o cuando se desbloquea el PIN de Admin
     void pull()
 
     // Polling periódico (2.5s en Admin, 5s en Cliente)
@@ -81,7 +89,7 @@ export function useTenantRealtime(
       window.removeEventListener('focus', handleFocus)
       unsubscribe()
     }
-  }, [tenant.id, pollIntervalMs])
+  }, [tenant.id, pollIntervalMs, hasAdminPinOption, adminPin])
 
   return { tenant, state, syncMode }
 }

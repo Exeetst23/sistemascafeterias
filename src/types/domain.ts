@@ -47,6 +47,13 @@ export interface TenantThemeTokens {
   metaThemeColor: string
 }
 
+export interface ClubReward {
+  id: string
+  title: string
+  pointsCost: number
+  description: string
+}
+
 export interface ClubConfig {
   name: string
   rewardTitle: string
@@ -54,6 +61,7 @@ export interface ClubConfig {
   pointsPerOrder: number
   welcomeCouponCode: string
   welcomeCouponBenefit: string
+  rewards: ClubReward[]
 }
 
 export interface TenantConfig {
@@ -72,6 +80,7 @@ export interface TenantConfig {
   logoUrl: string
   heroImageUrl: string
   tableCount: number
+  adminPin: string
   theme: TenantThemeTokens
   categories: { id: MenuCategoryId; label: string }[]
   menu: MenuItem[]
@@ -109,6 +118,8 @@ export interface Order {
   createdAt: string
   updatedAt: string
   customerName?: string
+  pointsEarned?: number
+  isRewardRedemption?: boolean
 }
 
 export type PaymentMethod = 'efectivo' | 'transferencia' | 'tarjeta'
@@ -131,6 +142,9 @@ export interface ClubMember {
   tenantId: string
   name: string
   whatsapp: string
+  email?: string
+  verified?: boolean
+  coupon?: string
   points: number
   visits: number
   joinedAt: string
@@ -138,6 +152,42 @@ export interface ClubMember {
   daysSinceLastVisit: number
   favoriteItem: string
   welcomeCouponRedeemed: boolean
+}
+
+export interface ClubSession {
+  member: ClubMember
+  sessionToken: string
+}
+
+export interface SendOtpResult {
+  ok: boolean
+  sent: boolean
+  demoCode?: string
+  expiresInMinutes?: number
+  fallbackReason?: string
+  error?: string
+}
+
+export interface VerifyOtpResult {
+  ok: boolean
+  sessionToken?: string
+  member?: ClubMember
+  state?: TenantRuntimeState
+  error?: string
+}
+
+export interface RedeemRewardResult {
+  ok: boolean
+  order?: Order
+  member?: ClubMember
+  state?: TenantRuntimeState
+  error?: string
+}
+
+export interface OrderSubmitResult {
+  order: Order
+  pointsEarned?: number
+  member?: ClubMember
 }
 
 export interface LiveAlert {
