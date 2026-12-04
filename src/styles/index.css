@@ -1,0 +1,198 @@
+@import "tailwindcss";
+
+/*
+ * Arquitectura de Design Tokens (Tailwind CSS v4 · Espacio OKLCH)
+ * Capa 1: Brand Tokens (--brand-*, --surface-*, --text-*) inyectados dinámicamente por comercio
+ * Capa 2: Semantic Tokens (@theme inline -> --color-*)
+ * Capa 3: Component Utilities & Variants (CVA)
+ */
+
+:root {
+  /* Defaults de Bohemia Café (se sobrescriben dinámicamente en applyTenantTheme) */
+  --brand-primary: oklch(35% 0.065 162);
+  --brand-primary-foreground: oklch(98% 0.008 82);
+  --brand-secondary: oklch(58% 0.068 68);
+  --brand-secondary-foreground: oklch(99% 0.005 82);
+  --brand-accent: oklch(69% 0.135 78);
+  --brand-accent-foreground: oklch(22% 0.02 55);
+
+  --surface-base: oklch(97.5% 0.01 82);
+  --surface-card: oklch(99.4% 0.004 82);
+  --surface-subtle: oklch(93.8% 0.017 78);
+
+  --text-primary: oklch(22% 0.02 55);
+  --text-muted: oklch(46% 0.024 62);
+  --border-subtle: oklch(88% 0.018 76);
+
+  /* Estados operativos del salón */
+  --status-free: oklch(53% 0.115 156);
+  --status-occupied: oklch(48% 0.075 232);
+  --status-waiter: oklch(73% 0.165 74);
+  --status-bill: oklch(55% 0.185 26);
+
+  --font-display-family: "Fraunces", Georgia, serif;
+  --font-sans-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+}
+
+@theme inline {
+  /* Capa Semántica conectada a variables dinámicas por tenant */
+  --color-background: var(--surface-base);
+  --color-foreground: var(--text-primary);
+
+  --color-card: var(--surface-card);
+  --color-card-foreground: var(--text-primary);
+
+  --color-subtle: var(--surface-subtle);
+  --color-muted: var(--surface-subtle);
+  --color-muted-foreground: var(--text-muted);
+
+  --color-primary: var(--brand-primary);
+  --color-primary-foreground: var(--brand-primary-foreground);
+
+  --color-secondary: var(--brand-secondary);
+  --color-secondary-foreground: var(--brand-secondary-foreground);
+
+  --color-accent: var(--brand-accent);
+  --color-accent-foreground: var(--brand-accent-foreground);
+
+  --color-border: var(--border-subtle);
+  --color-ring: var(--brand-primary);
+  --color-ring-offset: var(--surface-base);
+
+  --color-destructive: var(--status-bill);
+  --color-destructive-foreground: oklch(99% 0.004 82);
+
+  --color-status-free: var(--status-free);
+  --color-status-occupied: var(--status-occupied);
+  --color-status-waiter: var(--status-waiter);
+  --color-status-bill: var(--status-bill);
+
+  --color-primary-soft: color-mix(in oklab, var(--brand-primary) 11%, transparent);
+  --color-secondary-soft: color-mix(in oklab, var(--brand-secondary) 14%, transparent);
+  --color-accent-soft: color-mix(in oklab, var(--brand-accent) 18%, transparent);
+  --color-waiter-soft: color-mix(in oklab, var(--status-waiter) 18%, transparent);
+  --color-bill-soft: color-mix(in oklab, var(--status-bill) 14%, transparent);
+  --color-free-soft: color-mix(in oklab, var(--status-free) 13%, transparent);
+
+  /* Tipografía */
+  --font-display: var(--font-display-family);
+  --font-sans: var(--font-sans-family);
+
+  /* Radios editoriales con jerarquía clara */
+  --radius-sm: 0.375rem;
+  --radius-md: 0.625rem;
+  --radius-lg: 0.875rem;
+  --radius-xl: 1.25rem;
+  --radius-2xl: 1.5rem;
+
+  /* Motion Identity (Premium / Tactile) */
+  --animate-sheet-up: sheet-up 0.3s cubic-bezier(0.2, 0, 0, 1);
+  --animate-fade-in: fade-in 0.2s cubic-bezier(0.2, 0, 0, 1);
+  --animate-pop-in: pop-in 0.24s cubic-bezier(0.175, 0.885, 0.32, 1.2);
+  --animate-pulse-amber: pulse-amber 1.8s ease-in-out infinite;
+  --animate-pulse-bill: pulse-bill 1.6s ease-in-out infinite;
+
+  @keyframes sheet-up {
+    from {
+      opacity: 0;
+      transform: translateY(1.25rem);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes pop-in {
+    from {
+      opacity: 0;
+      transform: scale(0.96) translateY(0.5rem);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+
+  @keyframes pulse-amber {
+    0%, 100% {
+      box-shadow: 0 0 0 0 color-mix(in oklab, var(--status-waiter) 45%, transparent);
+    }
+    50% {
+      box-shadow: 0 0 0 8px color-mix(in oklab, var(--status-waiter) 0%, transparent);
+    }
+  }
+
+  @keyframes pulse-bill {
+    0%, 100% {
+      box-shadow: 0 0 0 0 color-mix(in oklab, var(--status-bill) 42%, transparent);
+    }
+    50% {
+      box-shadow: 0 0 0 8px color-mix(in oklab, var(--status-bill) 0%, transparent);
+    }
+  }
+}
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    -webkit-tap-highlight-color: transparent;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, .font-editorial {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
+  }
+}
+
+@utility no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility paper-grain {
+  background-image: radial-gradient(
+    color-mix(in oklab, var(--brand-secondary) 8%, transparent) 0.75px,
+    transparent 0.75px
+  );
+  background-size: 18px 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

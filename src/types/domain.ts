@@ -1,0 +1,186 @@
+export type MenuCategoryId =
+  | 'cafeteria'
+  | 'jugos'
+  | 'dulce'
+  | 'salado'
+
+export type ItemBadge = 'Recomendado' | 'Sin TACC' | 'Veggie'
+
+export interface CustomizationGroup {
+  id: string
+  label: string
+  required?: boolean
+  options: {
+    id: string
+    label: string
+    priceDelta: number
+  }[]
+}
+
+export interface MenuItem {
+  id: string
+  name: string
+  category: MenuCategoryId
+  price: number
+  description: string
+  image: string
+  badges: ItemBadge[]
+  popularScore: number
+  prepMinutes: number
+  customizationGroups?: CustomizationGroup[]
+  tags: string[]
+}
+
+export interface TenantThemeTokens {
+  brandPrimary: string
+  brandPrimaryForeground: string
+  brandSecondary: string
+  brandSecondaryForeground: string
+  brandAccent: string
+  brandAccentForeground: string
+  surfaceBase: string
+  surfaceCard: string
+  surfaceSubtle: string
+  textPrimary: string
+  textMuted: string
+  borderSubtle: string
+  metaThemeColor: string
+}
+
+export interface ClubConfig {
+  name: string
+  rewardTitle: string
+  pointsRequired: number
+  pointsPerOrder: number
+  welcomeCouponCode: string
+  welcomeCouponBenefit: string
+}
+
+export interface TenantConfig {
+  id: string
+  name: string
+  shortName: string
+  tagline: string
+  address: string
+  city: string
+  instagramHandle: string
+  instagramUrl: string
+  whatsappPhone: string
+  hours: string
+  bakeryPartner?: string
+  petFriendly?: boolean
+  logoUrl: string
+  heroImageUrl: string
+  tableCount: number
+  theme: TenantThemeTokens
+  categories: { id: MenuCategoryId; label: string }[]
+  menu: MenuItem[]
+  club: ClubConfig
+}
+
+export interface SelectedOption {
+  groupId: string
+  groupLabel: string
+  optionId: string
+  optionLabel: string
+  priceDelta: number
+}
+
+export interface CartItem {
+  cartKey: string
+  menuItemId: string
+  name: string
+  unitPrice: number
+  quantity: number
+  image: string
+  options: SelectedOption[]
+  notes: string
+}
+
+export type OrderStatus = 'new' | 'preparing' | 'delivered'
+
+export interface Order {
+  id: string
+  tenantId: string
+  tableNumber: number
+  items: CartItem[]
+  total: number
+  status: OrderStatus
+  createdAt: string
+  updatedAt: string
+  customerName?: string
+}
+
+export type PaymentMethod = 'efectivo' | 'transferencia' | 'tarjeta'
+
+export type TableStatus = 'free' | 'occupied' | 'calling_waiter' | 'requesting_bill'
+
+export interface TableState {
+  tableNumber: number
+  status: TableStatus
+  currentTotal: number
+  activeOrderIds: string[]
+  lastEventAt?: string
+  waiterCalledAt?: string
+  billRequestedAt?: string
+  paymentMethod?: PaymentMethod
+}
+
+export interface ClubMember {
+  id: string
+  tenantId: string
+  name: string
+  whatsapp: string
+  points: number
+  visits: number
+  joinedAt: string
+  lastVisitAt: string
+  daysSinceLastVisit: number
+  favoriteItem: string
+  welcomeCouponRedeemed: boolean
+}
+
+export interface LiveAlert {
+  id: string
+  tenantId: string
+  type: 'order' | 'waiter' | 'bill' | 'club'
+  tableNumber?: number
+  message: string
+  createdAt: string
+  acknowledged: boolean
+}
+
+export interface TenantRuntimeState {
+  tenantId: string
+  tables: Record<number, TableState>
+  orders: Order[]
+  clubMembers: ClubMember[]
+  alerts: LiveAlert[]
+  updatedAt: string
+}
+
+export interface AIWaiterMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  recommendedItemIds?: string[]
+  comboNote?: string
+  source?: 'api' | 'local'
+}
+
+export interface AIBusinessAction {
+  title: string
+  impact: string
+  detail: string
+  metricBasis: string
+}
+
+export interface AIBusinessDiagnosis {
+  generatedAt: string
+  source: 'api' | 'local'
+  summary: string
+  peakHours: string
+  averageTicket: number
+  starProduct: string
+  actions: AIBusinessAction[]
+}
