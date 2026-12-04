@@ -209,7 +209,39 @@ export function MenuWelcomeSplash({
           : 'cursor-pointer pointer-events-auto'
       )}
     >
-      {/* Capa Ambiental: resplandor cálido OKLCH de cada marca sin saturar la superficie editorial */}
+      {/* Capa Ambiental: foto sutil del salón local (si es asset propio) + resplandor cálido OKLCH */}
+      {tenant.heroImageUrl.startsWith('/images/') && (
+        <motion.div
+          aria-hidden="true"
+          initial={prefersReducedMotion ? { opacity: 0.06 } : { opacity: 0, scale: 1.04 }}
+          animate={
+            isExiting
+              ? { opacity: 0 }
+              : prefersReducedMotion
+                ? { opacity: 0.06 }
+                : { opacity: 0.075, scale: 1 }
+          }
+          transition={
+            isExiting
+              ? { duration: Math.min(exitDuration, 0.36), ease: EASE_CONTENT_EXIT }
+              : { duration: 1.2, ease: EASE_SILKY_OUT }
+          }
+          style={{
+            WebkitMaskImage:
+              'radial-gradient(ellipse 85% 75% at 50% 48%, black 15%, transparent 82%)',
+            maskImage:
+              'radial-gradient(ellipse 85% 75% at 50% 48%, black 15%, transparent 82%)',
+          }}
+          className="pointer-events-none absolute inset-0 overflow-hidden"
+        >
+          <img
+            src={tenant.heroImageUrl}
+            alt=""
+            className="size-full object-cover saturate-75"
+          />
+        </motion.div>
+      )}
+
       <motion.div
         aria-hidden="true"
         initial={prefersReducedMotion ? { opacity: 0.7 } : { opacity: 0, scale: 0.94 }}
