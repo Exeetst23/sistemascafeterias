@@ -1,10 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import type { TenantConfig } from '@/types/domain'
 
 interface TenantLogoProps {
   tenant: TenantConfig
-  size?: 'sm' | 'md' | 'lg'
+  size?: 'sm' | 'md' | 'lg' | 'xl'
   className?: string
 }
 
@@ -12,11 +12,20 @@ const SIZE_MAP = {
   sm: 'size-9 text-base',
   md: 'size-11 text-lg',
   lg: 'size-14 text-2xl',
+  xl: 'size-20 text-4xl',
 }
 
 export function TenantLogo({ tenant, size = 'md', className }: TenantLogoProps) {
   const [imgFailed, setImgFailed] = useState(false)
-  const useImage = tenant.id === 'bohemia' && !imgFailed
+
+  useEffect(() => {
+    setImgFailed(false)
+  }, [tenant.id, tenant.logoUrl])
+
+  const useImage =
+    Boolean(tenant.logoUrl) &&
+    (tenant.id === 'bohemia' || tenant.logoUrl !== '/brands/bohemia-logo.jpg') &&
+    !imgFailed
 
   return (
     <div

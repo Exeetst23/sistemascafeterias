@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { resolveTenant } from '@/config/tenants'
 import { applyTenantTheme } from '@/lib/theme'
 import { realtimeStore, type SyncMode } from '@/services/realtimeStore'
@@ -31,8 +31,11 @@ export function useTenantRealtime(
   const hasAdminPinOption = options !== undefined && 'adminPin' in options
   const adminPin = options?.adminPin
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyTenantTheme(tenant)
+  }, [tenant])
+
+  useEffect(() => {
     setState(realtimeStore.getState(tenant.id))
   }, [tenant])
 

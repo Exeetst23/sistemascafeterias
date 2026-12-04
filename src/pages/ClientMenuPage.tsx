@@ -26,6 +26,7 @@ import { TenantLogo } from '@/components/TenantLogo'
 import { BillDrawer } from '@/components/client/BillDrawer'
 import { CartDrawer } from '@/components/client/CartDrawer'
 import { ClubBohemiaModal } from '@/components/client/ClubBohemiaModal'
+import { MenuWelcomeSplash } from '@/components/client/MenuWelcomeSplash'
 import { ProductModal } from '@/components/client/ProductModal'
 import { VirtualWaiterModal } from '@/components/client/VirtualWaiterModal'
 import { Badge } from '@/components/ui/badge'
@@ -78,11 +79,13 @@ export function ClientMenuPage() {
   })
   const prefersReducedMotion = useReducedMotion()
 
-  const parsedMesa = Number(searchParams.get('mesa'))
-  const tableNumber =
+  const rawMesa = searchParams.get('mesa')
+  const parsedMesa =
+    rawMesa !== null && rawMesa.trim() !== '' ? Number(rawMesa) : Number.NaN
+  const hasExplicitTable =
     Number.isInteger(parsedMesa) && parsedMesa >= 1 && parsedMesa <= tenant.tableCount
-      ? parsedMesa
-      : 4
+  const tableNumber = hasExplicitTable ? parsedMesa : 4
+  const splashTableNumber = hasExplicitTable ? parsedMesa : null
 
   const [activeCategory, setActiveCategory] = useState<'all' | MenuCategoryId>('all')
   const [onlySinTacc, setOnlySinTacc] = useState(false)
@@ -380,6 +383,12 @@ export function ClientMenuPage() {
 
   return (
     <div className="min-h-dvh bg-background paper-grain text-foreground pb-28">
+      <MenuWelcomeSplash
+        key={tenant.id}
+        tenant={tenant}
+        tableNumber={splashTableNumber}
+      />
+
       <div className="mx-auto w-full max-w-[480px] min-h-dvh bg-background sm:border-x sm:border-border/70">
         {/* Header Editorial de Marca */}
         <motion.header
