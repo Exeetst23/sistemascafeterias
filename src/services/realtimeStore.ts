@@ -12,6 +12,7 @@ import type {
   SendOtpResult,
   TableState,
   TenantRuntimeState,
+  VerifyAdminPinResult,
   VerifyOtpResult,
 } from '@/types/domain'
 
@@ -21,10 +22,16 @@ export interface SyncFromCloudOptions {
   adminPin?: string | null
 }
 
+export interface SalonActionResult {
+  ok: boolean
+  alert?: LiveAlert
+  error?: string
+}
+
 /**
  * Motor en tiempo real multi-dispositivo respaldado por Cloudflare D1 (`/api/:tenantId/*`).
- * Mantiene caché optimista local + BroadcastChannel para 0 ms de latencia en el mismo navegador
- * y fallback transparente si el entorno corre sin backend Worker.
+ * Mantiene caché local + BroadcastChannel para respuesta inmediata entre pestañas,
+ * timeouts defensivos y manejo limpio de cortes de red sin pérdida de carrito.
  */
 export interface RealtimeRepository {
   getState(tenantId: string): TenantRuntimeState
@@ -38,8 +45,8 @@ export interface RealtimeRepository {
     listener: (state: TenantRuntimeState, alert?: LiveAlert, mode?: SyncMode) => void
   ): () => void
 
-  // Admin PIN
-  verifyAdminPin(tenantId: string, pin: string): Promise<{ ok: boolean; error?: string }>
+  // Admin PIN (100% validado en el servidor Worker)
+  verifyAdminPin(tenantId: string, pin: string): Promise<VerifyAdminPinResult>
   getStoredAdminPin(tenantId: string): string | null
   clearAdminPin(tenantId: string): void
 
@@ -55,7 +62,8 @@ export interface RealtimeRepository {
   redeemClubReward(
     tenantId: string,
     rewardId: string,
-    tableNumber: number
+    tableNumber: number,
+    idempotencyKey?: string
   ): Promise<RedeemRewardResult>
 
   // Salón & Pedidos
@@ -63,23 +71,28 @@ export interface RealtimeRepository {
     tenantId: string,
     tableNumber: number,
     items: CartItem[],
-    customerName?: string
+    customerName?: string,
+    idempotencyKey?: string
   ): Promise<OrderSubmitResult>
-  callWaiter(tenantId: string, tableNumber: number): LiveAlert
-  requestBill(tenantId: string, tableNumber: number, paymentMethod: PaymentMethod): LiveAlert
+  callWaiter(tenantId: string, tableNumber: number): Promise<SalonActionResult>
+  requestBill(
+    tenantId: string,
+    tableNumber: number,
+    paymentMethod: PaymentMethod
+  ): Promise<SalonActionResult>
 
   // Operaciones administrativas (envían X-Admin-Pin automáticamente)
-  updateOrderStatus(tenantId: string, orderId: string, status: OrderStatus): void
-  markTableAttended(tenantId: string, tableNumber: number): void
-  closeTable(tenantId: string, tableNumber: number): void
+  updateOrderStatus(tenantId: string, orderId: string, status: OrderStatus): Promise<boolean>
+  markTableAttended(tenantId: string, tableNumber: number): Promise<boolean>
+  closeTable(tenantId: string, tableNumber: number): Promise<boolean>
   addClubPointsManual(
     tenantId: string,
     memberId: string,
     pointsDelta: number,
     reason?: string
   ): Promise<boolean>
-  acknowledgeAlerts(tenantId: string): void
-  resetDemo(tenantId: string): TenantRuntimeState
+  acknowledgeAlerts(tenantId: string): Promise<boolean>
+  resetDemo(tenantId: string): Promise<TenantRuntimeState>
 
   // Métodos legacy compatibles con versiones previas de UI
   registerClubMember(tenantId: string, name: string, whatsapp: string): ClubMember
@@ -91,20 +104,13 @@ const CHANNEL_PREFIX = 'gastro_saas_rt_'
 const ADMIN_PIN_PREFIX = 'admin_pin_'
 const CLUB_SESSION_PREFIX = 'club_session_'
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+const DEFAULT_FETCH_TIMEOUT_MS = 8500
 
 interface BroadcastPayload {
   tenantId: string
   state: TenantRuntimeState
   alert?: LiveAlert
   senderId: string
-}
-
-interface LocalPendingOtp {
-  name: string
-  email: string
-  whatsapp: string
-  code: string
-  expiresAt: number
 }
 
 const TAB_SENDER_ID =
@@ -125,6 +131,20 @@ function generateClientId(prefix: string): string {
     return `${prefix}_${crypto.randomUUID().slice(0, 12)}`
   }
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+}
+
+async function fetchWithTimeout(
+  input: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(input, { ...init, signal: controller.signal })
+  } finally {
+    globalThis.clearTimeout(timer)
+  }
 }
 
 function createInitialState(tenantId: string): TenantRuntimeState {
@@ -243,12 +263,12 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       email: 'camila.pereyra@gmail.com',
       verified: true,
       coupon: tenant.club.welcomeCouponCode,
-      points: 80,
-      visits: 7,
+      points: 75,
+      visits: 9,
       joinedAt: daysAgoISO(95),
       lastVisitAt: daysAgoISO(3),
       daysSinceLastVisit: 3,
-      favoriteItem: 'Flat White',
+      favoriteItem: firstCoffee.name,
       welcomeCouponRedeemed: true,
     },
     {
@@ -259,12 +279,12 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       email: 'luciano.benitez@gmail.com',
       verified: true,
       coupon: tenant.club.welcomeCouponCode,
-      points: 60,
-      visits: 5,
+      points: 52,
+      visits: 6,
       joinedAt: daysAgoISO(120),
       lastVisitAt: daysAgoISO(36),
       daysSinceLastVisit: 36,
-      favoriteItem: 'Tostón de Palta y Huevo Revuelto',
+      favoriteItem: brunchItem.name,
       welcomeCouponRedeemed: true,
     },
     {
@@ -275,12 +295,12 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       email: 'sofia.nardelli@gmail.com',
       verified: true,
       coupon: tenant.club.welcomeCouponCode,
-      points: 40,
-      visits: 3,
+      points: 38,
+      visits: 4,
       joinedAt: daysAgoISO(88),
       lastVisitAt: daysAgoISO(42),
       daysSinceLastVisit: 42,
-      favoriteItem: 'Bowl de Yogur Griego con Frutas y Granola',
+      favoriteItem: freshItem.name,
       welcomeCouponRedeemed: false,
     },
     {
@@ -291,12 +311,12 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       email: 'martin.sponton@gmail.com',
       verified: true,
       coupon: tenant.club.welcomeCouponCode,
-      points: 100,
-      visits: 9,
+      points: 125,
+      visits: 15,
       joinedAt: daysAgoISO(140),
       lastVisitAt: daysAgoISO(1),
       daysSinceLastVisit: 1,
-      favoriteItem: 'Capuchino Bohemia',
+      favoriteItem: firstCoffee.name,
       welcomeCouponRedeemed: true,
     },
     {
@@ -307,12 +327,12 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       email: 'valentina.cian@gmail.com',
       verified: true,
       coupon: tenant.club.welcomeCouponCode,
-      points: 20,
+      points: 18,
       visits: 2,
       joinedAt: daysAgoISO(64),
       lastVisitAt: daysAgoISO(33),
       daysSinceLastVisit: 33,
-      favoriteItem: 'Jugo Natural de Zanahoria y Naranja',
+      favoriteItem: sweetItem.name,
       welcomeCouponRedeemed: false,
     },
   ]
@@ -369,7 +389,6 @@ class CloudRealtimeStore implements RealtimeRepository {
   private initializedCloudTenants = new Set<string>()
   private pendingMutations = new Map<string, number>()
   private adminPins = new Map<string, string>()
-  private localOtps = new Map<string, LocalPendingOtp>()
   private syncMode: SyncMode = 'local'
 
   getSyncMode(): SyncMode {
@@ -416,46 +435,52 @@ class CloudRealtimeStore implements RealtimeRepository {
     }
   }
 
-  async verifyAdminPin(
-    tenantId: string,
-    pin: string
-  ): Promise<{ ok: boolean; error?: string }> {
+  async verifyAdminPin(tenantId: string, pin: string): Promise<VerifyAdminPinResult> {
     const tenant = resolveTenant(tenantId)
     const cleanPin = pin.trim()
     if (!cleanPin) {
       return { ok: false, error: 'Ingresá el PIN de administrador.' }
     }
 
-    if (typeof fetch !== 'undefined') {
-      try {
-        const res = await fetch(`${apiBase(tenant.id)}/admin/verify-pin`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Admin-Pin': cleanPin,
-          },
-          body: JSON.stringify({ pin: cleanPin }),
-        })
+    if (typeof fetch === 'undefined') {
+      return { ok: false, error: 'No hay conexión disponible para validar el acceso.' }
+    }
 
-        if (isJsonResponse(res)) {
-          const data = (await res.json()) as { ok?: boolean; error?: string }
-          if (res.ok && data.ok) {
-            this.syncMode = 'cloud'
-            this.saveAdminPin(tenant.id, cleanPin)
-            return { ok: true }
-          }
-          return { ok: false, error: data.error || 'PIN incorrecto' }
+    try {
+      const res = await fetchWithTimeout(`${apiBase(tenant.id)}/admin/verify-pin`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Pin': cleanPin,
+        },
+        body: JSON.stringify({ pin: cleanPin }),
+      })
+
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as VerifyAdminPinResult
+        if (res.ok && data.ok) {
+          this.syncMode = 'cloud'
+          this.saveAdminPin(tenant.id, cleanPin)
+          return { ok: true }
         }
-      } catch {
-        // Fallback local si no hay Worker disponible
+        return {
+          ok: false,
+          error: data.error || 'PIN incorrecto.',
+          retryAfterSeconds: data.retryAfterSeconds,
+          attemptsRemaining: data.attemptsRemaining,
+        }
+      }
+
+      return {
+        ok: false,
+        error: 'El servidor no respondió correctamente. Intentá nuevamente.',
+      }
+    } catch {
+      return {
+        ok: false,
+        error: 'Sin conexión con el servidor. Verificá tu señal e intentá de nuevo.',
       }
     }
-
-    if (cleanPin === tenant.adminPin) {
-      this.saveAdminPin(tenant.id, cleanPin)
-      return { ok: true }
-    }
-    return { ok: false, error: 'PIN incorrecto' }
   }
 
   getStoredClubSession(tenantId: string): ClubSession | null {
@@ -513,45 +538,36 @@ class CloudRealtimeStore implements RealtimeRepository {
       return { ok: false, sent: false, error: 'Ingresá un correo electrónico válido.' }
     }
 
-    if (typeof fetch !== 'undefined') {
-      try {
-        const res = await fetch(`${apiBase(resolved)}/club/send-code`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: cleanName,
-            email: normalizedEmail,
-            whatsapp: cleanWhatsapp || undefined,
-          }),
-        })
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/club/send-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: cleanName,
+          email: normalizedEmail,
+          whatsapp: cleanWhatsapp || undefined,
+        }),
+      })
 
-        if (isJsonResponse(res)) {
-          const data = (await res.json()) as SendOtpResult
-          if (res.ok && data.ok) {
-            this.syncMode = 'cloud'
-          }
-          return data
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as SendOtpResult
+        if (res.ok && data.ok) {
+          this.syncMode = 'cloud'
         }
-      } catch {
-        // Fallback offline transparente
+        return data
       }
-    }
 
-    const demoCode = '123456'
-    this.localOtps.set(`${resolved}::${normalizedEmail}`, {
-      name: cleanName,
-      email: normalizedEmail,
-      whatsapp: cleanWhatsapp,
-      code: demoCode,
-      expiresAt: Date.now() + 10 * 60_000,
-    })
-
-    return {
-      ok: true,
-      sent: false,
-      demoCode,
-      expiresInMinutes: 10,
-      fallbackReason: 'offline_demo',
+      return {
+        ok: false,
+        sent: false,
+        error: 'No pudimos contactar al servidor. Intentá nuevamente en unos segundos.',
+      }
+    } catch {
+      return {
+        ok: false,
+        sent: false,
+        error: 'Sin conexión a internet. Revisá tu señal y volvé a pedir el código.',
+      }
     }
   }
 
@@ -568,107 +584,43 @@ class CloudRealtimeStore implements RealtimeRepository {
       return { ok: false, error: 'Ingresá tu email y el código de 6 dígitos.' }
     }
 
-    if (typeof fetch !== 'undefined') {
-      try {
-        const res = await fetch(`${apiBase(tenant.id)}/club/verify-code`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: normalizedEmail, code: cleanCode }),
-        })
+    try {
+      const res = await fetchWithTimeout(`${apiBase(tenant.id)}/club/verify-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normalizedEmail, code: cleanCode }),
+      })
 
-        if (isJsonResponse(res)) {
-          const data = (await res.json()) as VerifyOtpResult
-          if (res.ok && data.ok && data.sessionToken && data.member) {
-            this.saveClubSession(tenant.id, {
-              sessionToken: data.sessionToken,
-              member: data.member,
-            })
-            if (isValidState(data.state)) {
-              this.applyCloudState(tenant.id, data.state, { suppressAlerts: true })
-            }
-            return data
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as VerifyOtpResult
+        if (res.ok && data.ok && data.sessionToken && data.member) {
+          this.syncMode = 'cloud'
+          this.saveClubSession(tenant.id, {
+            sessionToken: data.sessionToken,
+            member: data.member,
+          })
+          if (isValidState(data.state)) {
+            this.applyCloudState(tenant.id, data.state, { suppressAlerts: true })
           }
-          return {
-            ok: false,
-            error: data.error || 'El código ingresado es incorrecto o venció.',
-          }
+          return data
         }
-      } catch {
-        // Fallback offline
+        return {
+          ok: false,
+          attemptsRemaining: data.attemptsRemaining,
+          error: data.error || 'El código ingresado es incorrecto o venció.',
+        }
+      }
+
+      return {
+        ok: false,
+        error: 'No pudimos validar el código en este momento. Intentá de nuevo.',
+      }
+    } catch {
+      return {
+        ok: false,
+        error: 'Sin conexión a internet. Revisá tu señal y volvé a verificar el código.',
       }
     }
-
-    const pending = this.localOtps.get(`${tenant.id}::${normalizedEmail}`)
-    const expectedCode = pending?.code ?? '123456'
-    if (cleanCode !== expectedCode) {
-      return { ok: false, error: 'El código ingresado es incorrecto.' }
-    }
-    if (pending && pending.expiresAt < Date.now()) {
-      return { ok: false, error: 'El código venció. Pedí uno nuevo.' }
-    }
-
-    const state = this.getState(tenant.id)
-    const now = new Date().toISOString()
-    const existing = state.clubMembers.find(
-      (m) => m.email?.toLowerCase() === normalizedEmail
-    )
-
-    const member: ClubMember = existing
-      ? {
-          ...existing,
-          name: pending?.name || existing.name,
-          whatsapp: pending?.whatsapp || existing.whatsapp,
-          email: normalizedEmail,
-          verified: true,
-          coupon: existing.coupon ?? tenant.club.welcomeCouponCode,
-          lastVisitAt: now,
-          daysSinceLastVisit: 0,
-        }
-      : {
-          id: generateClientId('mem'),
-          tenantId: tenant.id,
-          name: pending?.name || normalizedEmail.split('@')[0],
-          whatsapp: pending?.whatsapp || '',
-          email: normalizedEmail,
-          verified: true,
-          coupon: tenant.club.welcomeCouponCode,
-          points: 20,
-          visits: 1,
-          joinedAt: now,
-          lastVisitAt: now,
-          daysSinceLastVisit: 0,
-          favoriteItem: tenant.menu[0]?.name ?? 'Flat White',
-          welcomeCouponRedeemed: false,
-        }
-
-    const sessionToken = generateClientId('sess')
-    this.localOtps.delete(`${tenant.id}::${normalizedEmail}`)
-
-    const nextMembers = existing
-      ? state.clubMembers.map((m) => (m.id === existing.id ? member : m))
-      : [member, ...state.clubMembers]
-
-    const alert: LiveAlert = {
-      id: generateClientId('alert'),
-      tenantId: tenant.id,
-      type: 'club',
-      message: `${member.name} verificó su cuenta en ${tenant.club.name}`,
-      createdAt: now,
-      acknowledged: false,
-    }
-
-    const nextState = this.saveAndBroadcast(
-      tenant.id,
-      {
-        ...state,
-        clubMembers: nextMembers,
-        alerts: [alert, ...state.alerts].slice(0, 20),
-      },
-      alert
-    )
-
-    this.saveClubSession(tenant.id, { sessionToken, member })
-    return { ok: true, sessionToken, member, state: nextState }
   }
 
   async restoreClubSession(tenantId: string): Promise<ClubSession | null> {
@@ -678,7 +630,7 @@ class CloudRealtimeStore implements RealtimeRepository {
 
     if (typeof fetch !== 'undefined') {
       try {
-        const res = await fetch(`${apiBase(resolved)}/club/me`, {
+        const res = await fetchWithTimeout(`${apiBase(resolved)}/club/me`, {
           method: 'GET',
           cache: 'no-store',
           headers: {
@@ -704,20 +656,8 @@ class CloudRealtimeStore implements RealtimeRepository {
           }
         }
       } catch {
-        // Fallback offline: mantener sesión local
+        // Mantener sesión en caché local ante corte transitorio de señal
       }
-    }
-
-    const localMatch = this.getState(resolved).clubMembers.find(
-      (m) => m.id === stored.member.id
-    )
-    if (localMatch) {
-      const reconciled: ClubSession = {
-        sessionToken: stored.sessionToken,
-        member: localMatch,
-      }
-      this.saveClubSession(resolved, reconciled)
-      return reconciled
     }
 
     return stored
@@ -726,7 +666,8 @@ class CloudRealtimeStore implements RealtimeRepository {
   async redeemClubReward(
     tenantId: string,
     rewardId: string,
-    tableNumber: number
+    tableNumber: number,
+    idempotencyKey?: string
   ): Promise<RedeemRewardResult> {
     const tenant = resolveTenant(tenantId)
     const session = this.getStoredClubSession(tenant.id)
@@ -734,140 +675,58 @@ class CloudRealtimeStore implements RealtimeRepository {
       return { ok: false, error: 'Iniciá sesión en el Club para canjear premios.' }
     }
 
-    if (typeof fetch !== 'undefined') {
-      try {
-        const res = await fetch(`${apiBase(tenant.id)}/club/redeem`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Club-Session': session.sessionToken,
-          },
-          body: JSON.stringify({
-            sessionToken: session.sessionToken,
-            rewardId,
-            tableNumber,
-          }),
-        })
+    const reqKey = idempotencyKey || generateClientId('redeem')
 
-        if (isJsonResponse(res)) {
-          const data = (await res.json()) as RedeemRewardResult
-          if (res.status === 401) {
-            this.logoutClubSession(tenant.id)
-            return { ok: false, error: data.error || 'Sesión expirada' }
-          }
-          if (res.ok && data.ok && data.member) {
-            this.saveClubSession(tenant.id, {
-              sessionToken: session.sessionToken,
-              member: data.member,
-            })
-            if (isValidState(data.state)) {
-              this.applyCloudState(tenant.id, data.state, { suppressAlerts: true })
-            }
-            return data
-          }
-          return {
-            ok: false,
-            error: data.error || 'No se pudo completar el canje.',
-          }
+    try {
+      const res = await fetchWithTimeout(`${apiBase(tenant.id)}/club/redeem`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Club-Session': session.sessionToken,
+          'X-Idempotency-Key': reqKey,
+        },
+        body: JSON.stringify({
+          sessionToken: session.sessionToken,
+          rewardId,
+          tableNumber,
+          idempotencyKey: reqKey,
+        }),
+      })
+
+      if (isJsonResponse(res)) {
+        const data = (await res.json()) as RedeemRewardResult
+        if (res.status === 401) {
+          this.logoutClubSession(tenant.id)
+          return { ok: false, error: data.error || 'Tu sesión venció. Volvé a ingresar.' }
         }
-      } catch {
-        // Fallback local si no hay Worker disponible
+        if (res.ok && data.ok && data.member) {
+          this.syncMode = 'cloud'
+          this.saveClubSession(tenant.id, {
+            sessionToken: session.sessionToken,
+            member: data.member,
+          })
+          if (isValidState(data.state)) {
+            this.applyCloudState(tenant.id, data.state, { suppressAlerts: true })
+          }
+          return data
+        }
+        return {
+          ok: false,
+          duplicate: data.duplicate,
+          error: data.error || 'No se pudo completar el canje.',
+        }
+      }
+
+      return {
+        ok: false,
+        error: 'El servidor no respondió al canje. Tus puntos siguen intactos.',
+      }
+    } catch {
+      return {
+        ok: false,
+        error: 'Sin conexión con la barra. Tus puntos siguen intactos: intentá de nuevo en unos segundos.',
       }
     }
-
-    const reward = tenant.club.rewards.find((r) => r.id === rewardId)
-    if (!reward) {
-      return { ok: false, error: 'Premio no encontrado.' }
-    }
-
-    const state = this.getState(tenant.id)
-    const currentMember =
-      state.clubMembers.find((m) => m.id === session.member.id) ?? session.member
-
-    if (currentMember.points < reward.pointsCost) {
-      return { ok: false, error: 'Te faltan puntos para canjear este premio' }
-    }
-
-    const now = new Date().toISOString()
-    const updatedMember: ClubMember = {
-      ...currentMember,
-      points: currentMember.points - reward.pointsCost,
-      lastVisitAt: now,
-      daysSinceLastVisit: 0,
-    }
-
-    const orderId = `CANJE-${tenant.id.slice(0, 3).toUpperCase()}-${generateClientId('rw').slice(-6).toUpperCase()}`
-    const contactInfo = updatedMember.email || updatedMember.whatsapp || 'Socio verificado'
-    const rewardItem: CartItem = {
-      cartKey: `reward::${reward.id}::${Date.now()}`,
-      menuItemId: reward.id,
-      name: `🎁 CANJE CLUB: ${reward.title} — Socio: ${updatedMember.name}`,
-      unitPrice: 0,
-      quantity: 1,
-      image: tenant.logoUrl,
-      options: [],
-      notes: `Canje de ${reward.pointsCost} pts (${contactInfo})`,
-    }
-
-    const order: Order = {
-      id: orderId,
-      tenantId: tenant.id,
-      tableNumber,
-      items: [rewardItem],
-      total: 0,
-      status: 'new',
-      createdAt: now,
-      updatedAt: now,
-      customerName: updatedMember.name,
-      isRewardRedemption: true,
-    }
-
-    const prevTable = state.tables[tableNumber] ?? {
-      tableNumber,
-      status: 'free',
-      currentTotal: 0,
-      activeOrderIds: [],
-    }
-    const nextTable: TableState = {
-      ...prevTable,
-      status: prevTable.status === 'free' ? 'occupied' : prevTable.status,
-      activeOrderIds: [order.id, ...prevTable.activeOrderIds],
-      lastEventAt: now,
-    }
-
-    const alert: LiveAlert = {
-      id: generateClientId('alert'),
-      tenantId: tenant.id,
-      type: 'order',
-      tableNumber,
-      message: `Mesa ${tableNumber} · 🎁 CANJE CLUB: ${reward.title} — ${updatedMember.name}`,
-      createdAt: now,
-      acknowledged: false,
-    }
-
-    const hasMemberInState = state.clubMembers.some((m) => m.id === updatedMember.id)
-    const nextMembers = hasMemberInState
-      ? state.clubMembers.map((m) => (m.id === updatedMember.id ? updatedMember : m))
-      : [updatedMember, ...state.clubMembers]
-
-    const nextState = this.saveAndBroadcast(
-      tenant.id,
-      {
-        ...state,
-        tables: { ...state.tables, [tableNumber]: nextTable },
-        orders: [order, ...state.orders],
-        clubMembers: nextMembers,
-        alerts: [alert, ...state.alerts].slice(0, 20),
-      },
-      alert
-    )
-
-    this.saveClubSession(tenant.id, {
-      sessionToken: session.sessionToken,
-      member: updatedMember,
-    })
-
-    return { ok: true, order, member: updatedMember, state: nextState }
   }
 
   private getSeenSet(tenantId: string): Set<string> {
@@ -974,7 +833,7 @@ class CloudRealtimeStore implements RealtimeRepository {
     method: 'POST' | 'PATCH' | 'PUT',
     body: unknown,
     options?: { clearSeenAlerts?: boolean; requireAdmin?: boolean }
-  ): Promise<{ ok: boolean; status: number }> {
+  ): Promise<{ ok: boolean; status: number; error?: string; alert?: LiveAlert }> {
     if (typeof fetch === 'undefined') return { ok: false, status: 0 }
     const currentPending = this.pendingMutations.get(tenantId) ?? 0
     this.pendingMutations.set(tenantId, currentPending + 1)
@@ -988,27 +847,49 @@ class CloudRealtimeStore implements RealtimeRepository {
         }
       }
 
-      const res = await fetch(`${apiBase(tenantId)}${path}`, {
+      const res = await fetchWithTimeout(`${apiBase(tenantId)}${path}`, {
         method,
         headers,
         body: JSON.stringify(body),
       })
 
-      if (!res.ok) return { ok: false, status: res.status }
-      if (!isJsonResponse(res)) return { ok: false, status: res.status }
+      if (!isJsonResponse(res)) {
+        return {
+          ok: false,
+          status: res.status,
+          error: 'El servidor no respondió correctamente.',
+        }
+      }
 
-      const payload = (await res.json()) as { state?: TenantRuntimeState }
+      const payload = (await res.json()) as {
+        ok?: boolean
+        error?: string
+        alert?: LiveAlert
+        state?: TenantRuntimeState
+      }
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          error: payload.error || 'No se pudo completar la operación.',
+        }
+      }
+
       if (options?.clearSeenAlerts) {
         this.getSeenSet(tenantId).clear()
       }
       if (isValidState(payload.state)) {
-        // Las alertas originadas por esta misma pestaña no deben volver a sonar aquí.
         this.applyCloudState(tenantId, payload.state, { suppressAlerts: true })
       }
-      return { ok: true, status: res.status }
+      return { ok: true, status: res.status, alert: payload.alert }
     } catch {
       this.syncMode = 'local'
-      return { ok: false, status: 0 }
+      return {
+        ok: false,
+        status: 0,
+        error: 'Sin conexión con el local. Verificá tu señal e intentá nuevamente.',
+      }
     } finally {
       const remaining = Math.max(0, (this.pendingMutations.get(tenantId) ?? 1) - 1)
       this.pendingMutations.set(tenantId, remaining)
@@ -1024,7 +905,6 @@ class CloudRealtimeStore implements RealtimeRepository {
       return { state: this.getState(resolved), connected: false }
     }
 
-    // Evitar pisar un cambio optimista mientras la mutación todavía viaja a D1.
     if ((this.pendingMutations.get(resolved) ?? 0) > 0) {
       return { state: this.getState(resolved), connected: this.syncMode === 'cloud' }
     }
@@ -1040,18 +920,13 @@ class CloudRealtimeStore implements RealtimeRepository {
         headers['X-Admin-Pin'] = pinToUse
       }
 
-      const res = await fetch(`${apiBase(resolved)}/state`, {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/state`, {
         method: 'GET',
         cache: 'no-store',
         headers,
       })
 
-      if (!res.ok) {
-        this.syncMode = 'local'
-        return { state: this.getState(resolved), connected: false }
-      }
-
-      if (!isJsonResponse(res)) {
+      if (!res.ok || !isJsonResponse(res)) {
         this.syncMode = 'local'
         return { state: this.getState(resolved), connected: false }
       }
@@ -1081,7 +956,7 @@ class CloudRealtimeStore implements RealtimeRepository {
         }
       }
     } catch {
-      // Si el JSON está corrupto regeneramos semilla
+      // Regenerar semilla local si el caché está corrupto
     }
     const fresh = createInitialState(resolved)
     this.persistCache(resolved, fresh)
@@ -1135,260 +1010,145 @@ class CloudRealtimeStore implements RealtimeRepository {
     tenantId: string,
     tableNumber: number,
     items: CartItem[],
-    customerName?: string
+    customerName?: string,
+    idempotencyKey?: string
   ): Promise<OrderSubmitResult> {
     const resolved = resolveTenant(tenantId).id
-    const state = this.getState(resolved)
     const clubSession = this.getStoredClubSession(resolved)
-    const now = new Date().toISOString()
-    const total = items.reduce((acc, item) => acc + item.unitPrice * item.quantity, 0)
-    const itemCount = items.reduce((s, i) => s + i.quantity, 0)
+    const resolvedCustomerName = customerName?.trim() || clubSession?.member.name
+    const reqKey = idempotencyKey || generateClientId('ord')
 
-    const orderNumber = 101 + state.orders.length
-    const suffix =
-      typeof crypto !== 'undefined' && 'randomUUID' in crypto
-        ? crypto.randomUUID().slice(0, 4).toUpperCase()
-        : Math.random().toString(36).slice(2, 6).toUpperCase()
-
-    const resolvedCustomerName = customerName || clubSession?.member.name
-    const order: Order = {
-      id: `ORD-${resolved.slice(0, 3).toUpperCase()}-${orderNumber}-${suffix}`,
-      tenantId: resolved,
-      tableNumber,
-      items,
-      total,
-      status: 'new',
-      createdAt: now,
-      updatedAt: now,
-      customerName: resolvedCustomerName,
-    }
-
-    const prevTable = state.tables[tableNumber] ?? {
-      tableNumber,
-      status: 'free',
-      currentTotal: 0,
-      activeOrderIds: [],
-    }
-
-    const nextTable: TableState = {
-      ...prevTable,
-      status:
-        prevTable.status === 'calling_waiter' || prevTable.status === 'requesting_bill'
-          ? prevTable.status
-          : 'occupied',
-      currentTotal: prevTable.currentTotal + total,
-      activeOrderIds: [order.id, ...prevTable.activeOrderIds],
-      lastEventAt: now,
-    }
-
-    const alert: LiveAlert = {
-      id: `alert_${Date.now()}_${suffix}`,
-      tenantId: resolved,
-      type: 'order',
-      tableNumber,
-      message: `Mesa ${tableNumber} envió un pedido (${itemCount} ${itemCount === 1 ? 'ítem' : 'ítems'})`,
-      createdAt: now,
-      acknowledged: false,
-    }
-
-    this.saveAndBroadcast(
-      resolved,
-      {
-        ...state,
-        tables: { ...state.tables, [tableNumber]: nextTable },
-        orders: [order, ...state.orders],
-        alerts: [alert, ...state.alerts].slice(0, 20),
-      },
-      alert
-    )
-
-    if (typeof fetch !== 'undefined') {
-      const currentPending = this.pendingMutations.get(resolved) ?? 0
-      this.pendingMutations.set(resolved, currentPending + 1)
-      try {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-        if (clubSession?.sessionToken) {
-          headers['X-Club-Session'] = clubSession.sessionToken
-        }
-
-        const res = await fetch(`${apiBase(resolved)}/orders`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            id: order.id,
-            tableNumber,
-            items,
-            customerName: resolvedCustomerName,
-            ...(clubSession?.sessionToken
-              ? { clubSessionToken: clubSession.sessionToken }
-              : {}),
-          }),
-        })
-
-        if (res.ok && isJsonResponse(res)) {
-          const payload = (await res.json()) as {
-            order?: Order
-            pointsEarned?: number
-            member?: ClubMember
-            state?: TenantRuntimeState
-          }
-          if (payload.member && clubSession) {
-            this.saveClubSession(resolved, {
-              sessionToken: clubSession.sessionToken,
-              member: payload.member,
-            })
-          }
-          if (isValidState(payload.state)) {
-            this.applyCloudState(resolved, payload.state, { suppressAlerts: true })
-          }
-          return {
-            order: payload.order ?? order,
-            pointsEarned: payload.pointsEarned,
-            member: payload.member,
-          }
-        }
-      } catch {
-        this.syncMode = 'local'
-      } finally {
-        const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
-        this.pendingMutations.set(resolved, remaining)
+    if (typeof fetch === 'undefined') {
+      return {
+        ok: false,
+        error: 'Sin conexión con el servidor. Tu carrito sigue guardado.',
       }
     }
 
-    // Fallback local: calcular puntos si existe sesión verificada activa
-    if (clubSession) {
-      const pointsEarned = total >= 1000 ? Math.floor(total / 1000) : 0
-      const updatedMember: ClubMember = {
-        ...clubSession.member,
-        points: clubSession.member.points + pointsEarned,
-        visits: clubSession.member.visits + 1,
-        lastVisitAt: now,
-        daysSinceLastVisit: 0,
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': reqKey,
       }
-      this.saveClubSession(resolved, {
-        sessionToken: clubSession.sessionToken,
-        member: updatedMember,
+      if (clubSession?.sessionToken) {
+        headers['X-Club-Session'] = clubSession.sessionToken
+      }
+
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/orders`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          tableNumber,
+          items,
+          customerName: resolvedCustomerName,
+          idempotencyKey: reqKey,
+          ...(clubSession?.sessionToken
+            ? { clubSessionToken: clubSession.sessionToken }
+            : {}),
+        }),
       })
 
-      const latest = this.getState(resolved)
-      const existsInLocal = latest.clubMembers.some((m) => m.id === updatedMember.id)
-      if (existsInLocal) {
-        this.saveAndBroadcast(resolved, {
-          ...latest,
-          clubMembers: latest.clubMembers.map((m) =>
-            m.id === updatedMember.id ? updatedMember : m
-          ),
+      if (!isJsonResponse(res)) {
+        return {
+          ok: false,
+          error: 'No pudimos confirmar tu pedido en la barra. Tu carrito sigue guardado: intentá de nuevo.',
+        }
+      }
+
+      const payload = (await res.json()) as {
+        ok?: boolean
+        order?: Order
+        pointsEarned?: number
+        member?: ClubMember
+        state?: TenantRuntimeState
+        duplicate?: boolean
+        error?: string
+      }
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          duplicate: payload.duplicate || res.status === 409,
+          error:
+            payload.error ||
+            'No se pudo enviar tu pedido. Tu carrito sigue guardado: revisá e intentá nuevamente.',
+        }
+      }
+
+      this.syncMode = 'cloud'
+      if (payload.member && clubSession) {
+        this.saveClubSession(resolved, {
+          sessionToken: clubSession.sessionToken,
+          member: payload.member,
         })
       }
-
+      if (isValidState(payload.state)) {
+        this.applyCloudState(resolved, payload.state, { suppressAlerts: true })
+      }
       return {
-        order: { ...order, pointsEarned },
-        pointsEarned,
-        member: updatedMember,
+        ok: true,
+        order: payload.order,
+        pointsEarned: payload.pointsEarned,
+        member: payload.member,
+      }
+    } catch {
+      this.syncMode = 'local'
+      return {
+        ok: false,
+        error: 'Se cortó la señal al enviar el pedido. Tu carrito sigue guardado: tocá para reintentar.',
+      }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
+    }
+  }
+
+  async callWaiter(tenantId: string, tableNumber: number): Promise<SalonActionResult> {
+    const resolved = resolveTenant(tenantId).id
+    const res = await this.runCloudMutation(
+      resolved,
+      `/salon/${tableNumber}/call-waiter`,
+      'POST',
+      {}
+    )
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.error || 'No pudimos avisar al mozo. Revisá tu señal e intentá de nuevo.',
       }
     }
-
-    return { order }
+    return { ok: true, alert: res.alert }
   }
 
-  callWaiter(tenantId: string, tableNumber: number): LiveAlert {
+  async requestBill(
+    tenantId: string,
+    tableNumber: number,
+    paymentMethod: PaymentMethod
+  ): Promise<SalonActionResult> {
     const resolved = resolveTenant(tenantId).id
-    const state = this.getState(resolved)
-    const now = new Date().toISOString()
-    const prevTable = state.tables[tableNumber] ?? {
-      tableNumber,
-      status: 'free',
-      currentTotal: 0,
-      activeOrderIds: [],
-    }
-
-    const alert: LiveAlert = {
-      id: `alert_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      tenantId: resolved,
-      type: 'waiter',
-      tableNumber,
-      message: `Mesa ${tableNumber} está llamando al mozo`,
-      createdAt: now,
-      acknowledged: false,
-    }
-
-    this.saveAndBroadcast(
+    const res = await this.runCloudMutation(
       resolved,
-      {
-        ...state,
-        tables: {
-          ...state.tables,
-          [tableNumber]: {
-            ...prevTable,
-            status: 'calling_waiter',
-            waiterCalledAt: now,
-            lastEventAt: now,
-          },
-        },
-        alerts: [alert, ...state.alerts].slice(0, 20),
-      },
-      alert
+      `/salon/${tableNumber}/request-bill`,
+      'POST',
+      { paymentMethod }
     )
-
-    void this.runCloudMutation(resolved, `/salon/${tableNumber}/call-waiter`, 'POST', {})
-
-    return alert
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.error || 'No pudimos solicitar la cuenta. Revisá tu señal e intentá de nuevo.',
+      }
+    }
+    return { ok: true, alert: res.alert }
   }
 
-  requestBill(tenantId: string, tableNumber: number, paymentMethod: PaymentMethod): LiveAlert {
-    const resolved = resolveTenant(tenantId).id
-    const state = this.getState(resolved)
-    const now = new Date().toISOString()
-    const prevTable = state.tables[tableNumber] ?? {
-      tableNumber,
-      status: 'free',
-      currentTotal: 0,
-      activeOrderIds: [],
-    }
-
-    const paymentLabels: Record<PaymentMethod, string> = {
-      efectivo: 'Efectivo',
-      transferencia: 'Transferencia / QR',
-      tarjeta: 'Tarjeta Débito/Crédito',
-    }
-
-    const alert: LiveAlert = {
-      id: `alert_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      tenantId: resolved,
-      type: 'bill',
-      tableNumber,
-      message: `Mesa ${tableNumber} pidió la cuenta (${paymentLabels[paymentMethod]})`,
-      createdAt: now,
-      acknowledged: false,
-    }
-
-    this.saveAndBroadcast(
-      resolved,
-      {
-        ...state,
-        tables: {
-          ...state.tables,
-          [tableNumber]: {
-            ...prevTable,
-            status: 'requesting_bill',
-            billRequestedAt: now,
-            paymentMethod,
-            lastEventAt: now,
-          },
-        },
-        alerts: [alert, ...state.alerts].slice(0, 20),
-      },
-      alert
-    )
-
-    void this.runCloudMutation(resolved, `/salon/${tableNumber}/request-bill`, 'POST', {
-      paymentMethod,
-    })
-
-    return alert
-  }
-
-  updateOrderStatus(tenantId: string, orderId: string, status: OrderStatus): void {
+  async updateOrderStatus(
+    tenantId: string,
+    orderId: string,
+    status: OrderStatus
+  ): Promise<boolean> {
     const resolved = resolveTenant(tenantId).id
     const state = this.getState(resolved)
     const now = new Date().toISOString()
@@ -1402,20 +1162,21 @@ class CloudRealtimeStore implements RealtimeRepository {
       orders: nextOrders,
     })
 
-    void this.runCloudMutation(
+    const res = await this.runCloudMutation(
       resolved,
       `/orders/${encodeURIComponent(orderId)}/status`,
       'PATCH',
       { status },
       { requireAdmin: true }
     )
+    return res.ok
   }
 
-  markTableAttended(tenantId: string, tableNumber: number): void {
+  async markTableAttended(tenantId: string, tableNumber: number): Promise<boolean> {
     const resolved = resolveTenant(tenantId).id
     const state = this.getState(resolved)
     const table = state.tables[tableNumber]
-    if (!table) return
+    if (!table) return false
 
     const nextStatus =
       table.currentTotal > 0 || table.activeOrderIds.length > 0 ? 'occupied' : 'free'
@@ -1436,7 +1197,7 @@ class CloudRealtimeStore implements RealtimeRepository {
       ),
     })
 
-    void this.runCloudMutation(
+    const res = await this.runCloudMutation(
       resolved,
       `/tables/${tableNumber}`,
       'PATCH',
@@ -1446,13 +1207,14 @@ class CloudRealtimeStore implements RealtimeRepository {
       },
       { requireAdmin: true }
     )
+    return res.ok
   }
 
-  closeTable(tenantId: string, tableNumber: number): void {
+  async closeTable(tenantId: string, tableNumber: number): Promise<boolean> {
     const resolved = resolveTenant(tenantId).id
     const state = this.getState(resolved)
     const table = state.tables[tableNumber]
-    if (!table) return
+    if (!table) return false
 
     const now = new Date().toISOString()
     const nextOrders = state.orders.map((ord) =>
@@ -1479,7 +1241,7 @@ class CloudRealtimeStore implements RealtimeRepository {
       ),
     })
 
-    void this.runCloudMutation(
+    const res = await this.runCloudMutation(
       resolved,
       `/tables/${tableNumber}`,
       'PATCH',
@@ -1489,6 +1251,7 @@ class CloudRealtimeStore implements RealtimeRepository {
       },
       { requireAdmin: true }
     )
+    return res.ok
   }
 
   async addClubPointsManual(
@@ -1498,23 +1261,6 @@ class CloudRealtimeStore implements RealtimeRepository {
     reason?: string
   ): Promise<boolean> {
     const resolved = resolveTenant(tenantId).id
-    const state = this.getState(resolved)
-    const now = new Date().toISOString()
-
-    this.saveAndBroadcast(resolved, {
-      ...state,
-      clubMembers: state.clubMembers.map((m) =>
-        m.id === memberId
-          ? {
-              ...m,
-              points: Math.max(0, m.points + pointsDelta),
-              visits: pointsDelta > 0 ? m.visits + 1 : m.visits,
-              lastVisitAt: now,
-              daysSinceLastVisit: 0,
-            }
-          : m
-      ),
-    })
 
     const res = await this.runCloudMutation(
       resolved,
@@ -1524,10 +1270,7 @@ class CloudRealtimeStore implements RealtimeRepository {
       { requireAdmin: true }
     )
 
-    if (res.status === 401 || res.status === 400 || res.status === 404) {
-      return false
-    }
-    return true
+    return res.ok
   }
 
   registerClubMember(tenantId: string, name: string, whatsapp: string): ClubMember {
@@ -1552,7 +1295,7 @@ class CloudRealtimeStore implements RealtimeRepository {
       whatsapp: cleanWa,
       coupon: tenant.club.welcomeCouponCode,
       verified: false,
-      points: tenant.club.pointsPerOrder,
+      points: tenant.loyaltyConfig.welcomeBonusPoints,
       visits: 1,
       joinedAt: now,
       lastVisitAt: now,
@@ -1582,7 +1325,6 @@ class CloudRealtimeStore implements RealtimeRepository {
 
     void this.runCloudMutation(tenant.id, '/club', 'POST', {
       action: 'register',
-      id: member.id,
       name: member.name,
       whatsapp: member.whatsapp,
     })
@@ -1594,7 +1336,7 @@ class CloudRealtimeStore implements RealtimeRepository {
     void this.addClubPointsManual(tenantId, memberId, pointsDelta)
   }
 
-  acknowledgeAlerts(tenantId: string): void {
+  async acknowledgeAlerts(tenantId: string): Promise<boolean> {
     const resolved = resolveTenant(tenantId).id
     const state = this.getState(resolved)
     this.saveAndBroadcast(resolved, {
@@ -1602,24 +1344,30 @@ class CloudRealtimeStore implements RealtimeRepository {
       alerts: state.alerts.map((a) => ({ ...a, acknowledged: true })),
     })
 
-    void this.runCloudMutation(resolved, '/alerts/ack', 'POST', {}, { requireAdmin: true })
+    const res = await this.runCloudMutation(
+      resolved,
+      '/alerts/ack',
+      'POST',
+      {},
+      { requireAdmin: true }
+    )
+    return res.ok
   }
 
-  resetDemo(tenantId: string): TenantRuntimeState {
+  async resetDemo(tenantId: string): Promise<TenantRuntimeState> {
     const resolved = resolveTenant(tenantId).id
     this.getSeenSet(resolved).clear()
-    const fresh = createInitialState(resolved)
-    const result = this.saveAndBroadcast(resolved, fresh)
-
-    void this.runCloudMutation(
+    const res = await this.runCloudMutation(
       resolved,
       '/reset',
       'POST',
       {},
       { clearSeenAlerts: true, requireAdmin: true }
     )
-
-    return result
+    if (res.ok) {
+      return this.getState(resolved)
+    }
+    return this.getState(resolved)
   }
 }
 

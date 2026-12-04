@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { CheckCircle2, Clock, Minus, Plus, Send, ShoppingBag, Trash2, X } from 'lucide-react'
+import { AlertCircle, CheckCircle2, Clock, Loader2, Minus, Plus, Send, ShoppingBag, Trash2, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -13,6 +13,8 @@ interface CartDrawerProps {
   items: CartItem[]
   tableOrders: Order[]
   defaultCustomerName?: string
+  isSubmitting?: boolean
+  submitError?: string | null
   onClose: () => void
   onUpdateQty: (cartKey: string, delta: number) => void
   onRemoveItem: (cartKey: string) => void
@@ -31,6 +33,8 @@ export function CartDrawer({
   items,
   tableOrders,
   defaultCustomerName = '',
+  isSubmitting = false,
+  submitError = null,
   onClose,
   onUpdateQty,
   onRemoveItem,
@@ -56,7 +60,7 @@ export function CartDrawer({
   const cartTotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0)
 
   const handleSend = () => {
-    if (items.length === 0) return
+    if (items.length === 0 || isSubmitting) return
     onSubmitOrder(customerName.trim() || undefined)
   }
 
@@ -108,7 +112,7 @@ export function CartDrawer({
                 transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                 onClick={onClose}
                 aria-label="Cerrar carrito"
-                className="size-9 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
+                className="size-11 shrink-0 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
               >
                 <X className="size-4" />
               </motion.button>
@@ -166,10 +170,11 @@ export function CartDrawer({
                                 whileTap={{ scale: 0.88 }}
                                 transition={{ type: 'spring', stiffness: 500, damping: 28 }}
                                 onClick={() => onRemoveItem(item.cartKey)}
+                                disabled={isSubmitting}
                                 aria-label={`Quitar ${item.name}`}
-                                className="text-muted-foreground hover:text-destructive cursor-pointer p-0.5 transition-colors"
+                                className="size-11 -mr-2.5 -mt-2.5 shrink-0 rounded-lg text-muted-foreground hover:text-destructive flex items-center justify-center cursor-pointer transition-colors disabled:opacity-40"
                               >
-                                <Trash2 className="size-3.5" />
+                                <Trash2 className="size-4" />
                               </motion.button>
                             </div>
 
@@ -189,16 +194,17 @@ export function CartDrawer({
                               <span className="text-sm font-bold tabular-nums text-primary">
                                 {formatARS(item.unitPrice * item.quantity)}
                               </span>
-                              <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-card p-0.5">
+                              <div className="inline-flex items-center gap-0.5 rounded-xl border border-border bg-card p-0.5">
                                 <motion.button
                                   type="button"
                                   whileTap={{ scale: 0.88 }}
                                   transition={{ type: 'spring', stiffness: 500, damping: 28 }}
                                   aria-label="Restar unidad"
+                                  disabled={isSubmitting}
                                   onClick={() => onUpdateQty(item.cartKey, -1)}
-                                  className="size-7 rounded-md flex items-center justify-center hover:bg-subtle cursor-pointer"
+                                  className="size-10 rounded-lg flex items-center justify-center hover:bg-subtle cursor-pointer disabled:opacity-40"
                                 >
-                                  <Minus className="size-3.5" />
+                                  <Minus className="size-4" />
                                 </motion.button>
                                 <div className="relative w-6 h-5 flex items-center justify-center overflow-hidden">
                                   <AnimatePresence mode="popLayout" initial={false}>
@@ -219,10 +225,11 @@ export function CartDrawer({
                                   whileTap={{ scale: 0.88 }}
                                   transition={{ type: 'spring', stiffness: 500, damping: 28 }}
                                   aria-label="Sumar unidad"
+                                  disabled={isSubmitting}
                                   onClick={() => onUpdateQty(item.cartKey, 1)}
-                                  className="size-7 rounded-md flex items-center justify-center hover:bg-subtle cursor-pointer"
+                                  className="size-10 rounded-lg flex items-center justify-center hover:bg-subtle cursor-pointer disabled:opacity-40"
                                 >
-                                  <Plus className="size-3.5" />
+                                  <Plus className="size-4" />
                                 </motion.button>
                               </div>
                             </div>
@@ -303,6 +310,22 @@ export function CartDrawer({
                   transition={{ type: 'spring', stiffness: 420, damping: 34 }}
                   className="p-5 border-t border-border bg-card space-y-3 shrink-0"
                 >
+                  <AnimatePresence initial={false}>
+                    {submitError && (
+                      <motion.div
+                        key="cart-submit-error"
+                        data-testid="cart-submit-error"
+                        role="alert"
+                        initial={{ opacity: 0, y: -4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -4 }}
+                        className="rounded-xl border border-destructive/35 bg-bill-soft px-3.5 py-2.5 flex items-start gap-2 text-xs font-medium text-destructive"
+                      >
+                        <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                        <span>{submitError}</span>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                   <div className="flex items-center justify-between text-sm">
                     <span className="text-muted-foreground">Total de este envío</span>
                     <span className="text-lg font-bold tabular-nums text-foreground">
@@ -310,12 +333,27 @@ export function CartDrawer({
                     </span>
                   </div>
                   <motion.div
-                    whileTap={{ scale: 0.96 }}
+                    whileTap={isSubmitting ? undefined : { scale: 0.96 }}
                     transition={{ type: 'spring', stiffness: 450, damping: 30 }}
                   >
-                    <Button onClick={handleSend} size="lg" className="w-full">
-                      <Send className="size-4" />
-                      Enviar a cocina y barra
+                    <Button
+                      data-testid="submit-order-btn"
+                      onClick={handleSend}
+                      size="lg"
+                      disabled={isSubmitting}
+                      className="w-full"
+                    >
+                      {isSubmitting ? (
+                        <>
+                          <Loader2 className="size-4 animate-spin" />
+                          Enviando pedido...
+                        </>
+                      ) : (
+                        <>
+                          <Send className="size-4" />
+                          Enviar a cocina y barra
+                        </>
+                      )}
                     </Button>
                   </motion.div>
                 </motion.div>

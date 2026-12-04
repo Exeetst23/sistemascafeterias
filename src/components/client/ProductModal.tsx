@@ -124,7 +124,7 @@ function ProductModalSheet({
           whileTap={{ scale: 0.92 }}
           transition={{ type: 'spring', stiffness: 500, damping: 30 }}
           aria-label="Cerrar detalle del producto"
-          className="absolute right-3 top-3 size-9 rounded-full bg-card/90 backdrop-blur-xs text-foreground flex items-center justify-center border border-border/60 cursor-pointer hover:bg-card shadow-xs"
+          className="absolute right-3 top-3 size-11 rounded-full bg-card/90 backdrop-blur-xs text-foreground flex items-center justify-center border border-border/60 cursor-pointer hover:bg-card shadow-xs"
         >
           <X className="size-4" />
         </motion.button>
@@ -189,7 +189,7 @@ function ProductModalSheet({
                       setSelectedMap((prev) => ({ ...prev, [group.id]: opt.id }))
                     }
                     className={cn(
-                      'flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-sm transition-colors cursor-pointer',
+                      'flex min-h-11 items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-sm transition-colors cursor-pointer',
                       active
                         ? 'border-primary bg-primary-soft text-foreground font-medium shadow-xs'
                         : 'border-border bg-background hover:bg-subtle/60 text-foreground'
@@ -255,7 +255,7 @@ function ProductModalSheet({
               aria-label="Restar cantidad"
               onClick={() => handleStepQty(-1)}
               className={cn(
-                'size-9 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer transition-opacity',
+                'size-11 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer transition-opacity',
                 quantity <= 1 && 'opacity-45'
               )}
             >
@@ -281,7 +281,7 @@ function ProductModalSheet({
               transition={{ type: 'spring', stiffness: 500, damping: 30 }}
               aria-label="Sumar cantidad"
               onClick={() => handleStepQty(1)}
-              className="size-9 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer"
+              className="size-11 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer"
             >
               <Plus className="size-4" />
             </motion.button>

@@ -88,15 +88,21 @@ function pickLocalRecommendations(
 
   // 2. Para acompañar un Flat White o café
   if (q.includes('flat white') || q.includes('acompanar') || q.includes('con un cafe') || q.includes('marid')) {
-    const cookie = findById('cookie-chocolate-nuez')
-    const chipa = findById('chipacitos-calentitos')
-    const torta = findById('porcion-torta-dia')
-    const picks = [cookie, chipa, torta].filter((x): x is MenuItem => Boolean(x))
+    const coffee = filterBy((m) => m.category === 'cafeteria')[0]
+    const sweet = filterBy((m) => m.category === 'dulce')[0]
+    const savory = filterBy((m) => m.category === 'salado')[0]
+    const picks = [sweet, savory, ...filterBy((m) => m.category === 'dulce').slice(1, 2)].filter(
+      (x, idx, arr): x is MenuItem => Boolean(x) && arr.findIndex((i) => i?.id === x?.id) === idx
+    )
     const fallback = picks.length > 0 ? picks : filterBy((m) => m.category === 'dulce' || m.category === 'salado').slice(0, 2)
+    const bakeryNote = tenant.bakeryPartner ? ` de ${tenant.bakeryPartner}` : ' artesanal'
     return {
-      text: `El Flat White es intenso y sedoso, así que pide algo con textura. Si te tentás con dulce, la Cookie tibia de Sucré Salé o la Torta de vitrina van bárbaro; si preferís salado, los Chipacitos recién salidos del horno nunca fallan.`,
+      text: `Para acompañar un buen café de especialidad, ${sweet ? `${sweet.name}${bakeryNote}` : 'nuestra pastelería'} va bárbaro; si preferís algo salado, ${savory ? savory.name : 'nuestras opciones de cocina'} nunca fallan.`,
       items: fallback,
-      comboNote: `Combo clásico de ${tenant.shortName}: Flat White + Cookie (${formatARS((findById('flat-white')?.price ?? 4800) + (cookie?.price ?? 4000))}).`,
+      comboNote:
+        coffee && sweet
+          ? `Combo clásico de ${tenant.shortName}: ${coffee.name} + ${sweet.name} (${formatARS(coffee.price + sweet.price)}).`
+          : undefined,
     }
   }
 
@@ -113,20 +119,25 @@ function pickLocalRecommendations(
     const items = filterBy(
       (m) => m.category === 'jugos' || m.id === 'latte-frio'
     ).slice(0, 3)
+    const cityShort = tenant.city.split(',')[0]
+    const leadFresh = items[0]?.name ?? 'nuestras opciones frescas'
     return {
-      text: `Para cortar el calor de Reconquista y merendar liviano, el Jugo de Zanahoria y Naranja recién prensado junto con el Bowl de Yogur Griego son los que más salen a la tarde.`,
+      text: `Para cortar el calor de ${cityShort} y merendar liviano, ${leadFresh} es de lo que más sale a la tarde en ${tenant.shortName}.`,
       items,
-      comboNote: 'Si igual querés café, el Latte Frío con leche de almendras queda súper suave.',
+      comboNote: findById('latte-frio')
+        ? 'Si igual querés café, el Latte Frío con leche de almendras queda súper suave.'
+        : 'Todo se prepara al momento con ingredientes frescos de estación.',
     }
   }
 
   // 4. Salado / brunch / almuerzo / hambre
   if (q.includes('salad') || q.includes('brunch') || q.includes('hambre') || q.includes('almuerz') || q.includes('tostad') || q.includes('palta')) {
     const items = filterBy((m) => m.category === 'salado').slice(0, 3)
+    const leadSavory = items[0]?.name ?? 'nuestros platos salados'
     return {
-      text: `Si venís con ganas de algo salado y completo, el Tostón de Palta y Huevo Revuelto y el Tostado en masa madre son los más pedidos del mediodía y la tarde.`,
+      text: `Si venís con ganas de algo salado y completo, ${leadSavory} es de los más pedidos del mediodía y la tarde.`,
       items,
-      comboNote: 'Podés sumarle un Jugo de Zanahoria y Naranja o un Flat White para armar el brunch completo.',
+      comboNote: 'Podés sumarle un jugo natural o tu café preferido para armar el brunch completo.',
     }
   }
 
@@ -142,8 +153,11 @@ function pickLocalRecommendations(
   // 6. Dulce / torta / pastelería
   if (q.includes('dulc') || q.includes('torta') || q.includes('postre') || q.includes('cookie') || q.includes('alfajor')) {
     const items = filterBy((m) => m.category === 'dulce').slice(0, 3)
+    const bakerySource = tenant.bakeryPartner
+      ? `Nuestra pastelería sale todos los días desde ${tenant.bakeryPartner}.`
+      : `Nuestra pastelería se hornea fresca todos los días en ${tenant.shortName}.`
     return {
-      text: `Nuestra pastelería sale todos los días desde Sucré Salé. Si querés algo para compartir elegí la Porción de Torta de vitrina; para algo más ágil, la Cookie tibia o el Alfajor de Maicena Sin TACC.`,
+      text: `${bakerySource} Estas son las opciones dulces favoritas de la casa:`,
       items,
     }
   }
@@ -276,7 +290,7 @@ Devolvé un diagnóstico corto en español rioplatense con 3 acciones concretas 
       {
         title: `Combo sugerido con ${starProduct} en horario valle (14:30 a 16:30)`,
         impact: '+18% en ticket promedio',
-        detail: `Ofrecé ${starProduct} + Cookie de Sucré Salé o Chipacitos con 10% menos en la carta digital. Ese combo suma margen alto sin recargar la cocina.`,
+        detail: `Ofrecé ${starProduct} + ${tenant.menu.find((m) => m.category === 'dulce')?.name ?? 'pastelería artesanal'} con 10% menos en la carta digital. Ese combo suma margen alto sin recargar la cocina.`,
         metricBasis: `Ticket actual ${formatARS(averageTicket)} vs. objetivo ${formatARS(Math.round(averageTicket * 1.18))}`,
       },
       {

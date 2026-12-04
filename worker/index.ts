@@ -1,4 +1,5 @@
-import { resolveTenant } from '../src/config/tenants'
+import { getTenantExact } from '../src/config/tenants'
+import { resolveTenantAdminPin } from './tenantSecrets'
 import type {
   CartItem,
   ClubMember,
@@ -6,6 +7,7 @@ import type {
   Order,
   OrderStatus,
   PaymentMethod,
+  SelectedOption,
   TableState,
   TableStatus,
   TenantConfig,
@@ -61,6 +63,7 @@ interface OtpCodeRow {
   code: string
   expires_at: string
   consumed: number
+  failed_attempts: number
   created_at: string
 }
 
@@ -74,17 +77,55 @@ interface AlertRow {
   created_at: string
 }
 
-const CORS_HEADERS: Record<string, string> = {
+interface RateLimitRow {
+  rate_key: string
+  tenant_id: string
+  scope: string
+  hits: number
+  window_start_ms: number
+  blocked_until_ms: number
+  updated_at: string
+}
+
+interface IdempotencyLockRow {
+  lock_key: string
+  tenant_id: string
+  scope: string
+  response_json: string | null
+  expires_at_ms: number
+  created_at: string
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Pin, X-Club-Session',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Pin, X-Club-Session, X-Idempotency-Key',
   'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
 }
 
 const VALID_ORDER_STATUSES = new Set<OrderStatus>(['new', 'preparing', 'delivered'])
 const VALID_PAYMENT_METHODS = new Set<PaymentMethod>(['efectivo', 'transferencia', 'tarjeta'])
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+
+// Reglas de seguridad y rate limiting
 const OTP_EXPIRY_MINUTES = 10
+const OTP_SEND_WINDOW_MS = 10 * 60_000
+const OTP_SEND_MAX_PER_WINDOW = 3
+const OTP_MAX_VERIFY_ATTEMPTS = 5
+
+const ADMIN_PIN_WINDOW_MS = 15 * 60_000
+const ADMIN_PIN_MAX_FAILURES = 5
+const ADMIN_PIN_LOCKOUT_MS = 5 * 60_000
+
+const ORDER_DUPLICATE_WINDOW_MS = 3_000
+const REDEEM_DUPLICATE_WINDOW_MS = 5_000
+const IDEMPOTENCY_TTL_MS = 5 * 60_000
+
+const MAX_ORDER_ITEMS = 40
+const MAX_ITEM_QUANTITY = 25
 
 const PAYMENT_LABELS: Record<PaymentMethod, string> = {
   efectivo: 'Efectivo',
@@ -92,18 +133,28 @@ const PAYMENT_LABELS: Record<PaymentMethod, string> = {
   tarjeta: 'Tarjeta Débito/Crédito',
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      ...CORS_HEADERS,
+      ...SECURITY_HEADERS,
+      ...(extraHeaders ?? {}),
     },
   })
 }
 
-function errorResponse(message: string, status = 400): Response {
-  return jsonResponse({ ok: false, error: message }, status)
+function errorResponse(
+  message: string,
+  status = 400,
+  extra?: Record<string, unknown>,
+  extraHeaders?: Record<string, string>
+): Response {
+  return jsonResponse({ ok: false, error: message, ...(extra ?? {}) }, status, extraHeaders)
 }
 
 function unauthorizedAdminResponse(message = 'PIN de administrador requerido'): Response {
@@ -121,6 +172,28 @@ function daysAgoISO(days: number): string {
 function daysSince(isoDate: string): number {
   const diffMs = Date.now() - new Date(isoDate).getTime()
   return Math.max(0, Math.floor(diffMs / 86_400_000))
+}
+
+function extractClientIp(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP')?.trim()
+  if (cfIp) return cfIp.slice(0, 64)
+  const forwarded = request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim()
+  if (forwarded) return forwarded.slice(0, 64)
+  return 'local'
+}
+
+function sanitizeIdempotencyKey(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim().replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 72)
+  return clean.length >= 8 ? clean : null
+}
+
+function parseTableNumber(raw: unknown, maxTables: number): number | null {
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null
+  if (typeof raw === 'string' && raw.trim() === '') return null
+  const num = Number(raw)
+  if (!Number.isInteger(num) || num < 1 || num > maxTables) return null
+  return num
 }
 
 function parseCartItems(raw: string): CartItem[] {
@@ -150,18 +223,375 @@ async function timingSafeEqualString(provided: string, expected: string): Promis
   return crypto.subtle.timingSafeEqual(providedHash, expectedHash)
 }
 
+type WorkerEnv = Env & {
+  APPS_SCRIPT_MAIL_SECRET?: string
+  TENANT_ADMIN_PINS_JSON?: string
+}
+
+function getExpectedAdminPin(tenant: TenantConfig, env: WorkerEnv): string | null {
+  const envPins =
+    typeof env.TENANT_ADMIN_PINS_JSON === 'string' ? env.TENANT_ADMIN_PINS_JSON : undefined
+  return resolveTenantAdminPin(tenant.id, envPins)
+}
+
 async function verifyAdminPinValue(
   provided: string | null | undefined,
-  expectedPin: string
+  expectedPin: string | null
 ): Promise<boolean> {
-  if (typeof provided !== 'string') return false
+  if (!expectedPin || typeof provided !== 'string') return false
   const trimmed = provided.trim()
   if (trimmed.length === 0) return false
   return timingSafeEqualString(trimmed, expectedPin)
 }
 
-async function hasValidAdminHeader(request: Request, tenant: TenantConfig): Promise<boolean> {
-  return verifyAdminPinValue(request.headers.get('X-Admin-Pin'), tenant.adminPin)
+async function checkAdminPinLockout(
+  db: D1Database,
+  tenantId: string,
+  clientIp: string,
+  nowMs: number
+): Promise<{ locked: boolean; retryAfterSeconds: number }> {
+  const rateKey = `pin:${tenantId}:${clientIp}`
+  const row = await db
+    .prepare('SELECT * FROM security_rate_limits WHERE rate_key = ? AND tenant_id = ? LIMIT 1')
+    .bind(rateKey, tenantId)
+    .first<RateLimitRow>()
+
+  if (row && Number(row.blocked_until_ms) > nowMs) {
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(1, Math.ceil((Number(row.blocked_until_ms) - nowMs) / 1000)),
+    }
+  }
+  return { locked: false, retryAfterSeconds: 0 }
+}
+
+async function recordAdminPinFailure(
+  db: D1Database,
+  tenantId: string,
+  clientIp: string,
+  nowMs: number
+): Promise<{ locked: boolean; retryAfterSeconds: number; attemptsRemaining: number }> {
+  const rateKey = `pin:${tenantId}:${clientIp}`
+  const nowIso = new Date(nowMs).toISOString()
+
+  const row = await db
+    .prepare('SELECT * FROM security_rate_limits WHERE rate_key = ? AND tenant_id = ? LIMIT 1')
+    .bind(rateKey, tenantId)
+    .first<RateLimitRow>()
+
+  const withinWindow =
+    row &&
+    Number(row.blocked_until_ms) <= nowMs &&
+    nowMs - Number(row.window_start_ms) < ADMIN_PIN_WINDOW_MS
+
+  const nextHits = withinWindow ? Number(row.hits) + 1 : 1
+  const nextWindowStart = withinWindow ? Number(row.window_start_ms) : nowMs
+  const locked = nextHits >= ADMIN_PIN_MAX_FAILURES
+  const blockedUntil = locked ? nowMs + ADMIN_PIN_LOCKOUT_MS : 0
+
+  await db
+    .prepare(
+      `INSERT INTO security_rate_limits
+        (rate_key, tenant_id, scope, hits, window_start_ms, blocked_until_ms, updated_at)
+       VALUES (?, ?, 'admin_pin', ?, ?, ?, ?)
+       ON CONFLICT(rate_key) DO UPDATE SET
+         hits = excluded.hits,
+         window_start_ms = excluded.window_start_ms,
+         blocked_until_ms = excluded.blocked_until_ms,
+         updated_at = excluded.updated_at`
+    )
+    .bind(rateKey, tenantId, nextHits, nextWindowStart, blockedUntil, nowIso)
+    .run()
+
+  return {
+    locked,
+    retryAfterSeconds: locked ? Math.ceil(ADMIN_PIN_LOCKOUT_MS / 1000) : 0,
+    attemptsRemaining: Math.max(0, ADMIN_PIN_MAX_FAILURES - nextHits),
+  }
+}
+
+async function clearAdminPinFailures(
+  db: D1Database,
+  tenantId: string,
+  clientIp: string
+): Promise<void> {
+  const rateKey = `pin:${tenantId}:${clientIp}`
+  await db
+    .prepare('DELETE FROM security_rate_limits WHERE rate_key = ? AND tenant_id = ?')
+    .bind(rateKey, tenantId)
+    .run()
+}
+
+async function hasValidAdminHeader(
+  request: Request,
+  env: Env,
+  tenant: TenantConfig
+): Promise<boolean> {
+  const provided = request.headers.get('X-Admin-Pin')
+  if (!provided || !provided.trim()) return false
+  const clientIp = extractClientIp(request)
+  const lock = await checkAdminPinLockout(env.DB, tenant.id, clientIp, Date.now())
+  if (lock.locked) return false
+  return verifyAdminPinValue(provided, getExpectedAdminPin(tenant, env))
+}
+
+async function requireAdminAuth(
+  request: Request,
+  env: Env,
+  tenant: TenantConfig
+): Promise<Response | null> {
+  const clientIp = extractClientIp(request)
+  const nowMs = Date.now()
+  const lock = await checkAdminPinLockout(env.DB, tenant.id, clientIp, nowMs)
+  if (lock.locked) {
+    const mins = Math.max(1, Math.ceil(lock.retryAfterSeconds / 60))
+    return errorResponse(
+      `Acceso bloqueado temporalmente por intentos fallidos. Probá nuevamente en ${mins} ${mins === 1 ? 'minuto' : 'minutos'}.`,
+      429,
+      { retryAfterSeconds: lock.retryAfterSeconds },
+      { 'Retry-After': String(lock.retryAfterSeconds) }
+    )
+  }
+
+  const provided = request.headers.get('X-Admin-Pin')
+  if (!provided || !provided.trim()) {
+    return unauthorizedAdminResponse()
+  }
+
+  const valid = await verifyAdminPinValue(provided, getExpectedAdminPin(tenant, env))
+  if (!valid) {
+    const failure = await recordAdminPinFailure(env.DB, tenant.id, clientIp, nowMs)
+    if (failure.locked) {
+      return errorResponse(
+        'Demasiados intentos fallidos. Acceso bloqueado por 5 minutos.',
+        429,
+        { retryAfterSeconds: failure.retryAfterSeconds, attemptsRemaining: 0 },
+        { 'Retry-After': String(failure.retryAfterSeconds) }
+      )
+    }
+    return jsonResponse(
+      {
+        ok: false,
+        error: 'PIN de administrador incorrecto.',
+        attemptsRemaining: failure.attemptsRemaining,
+      },
+      401
+    )
+  }
+
+  return null
+}
+
+async function checkSlidingWindowLimit(
+  db: D1Database,
+  tenantId: string,
+  rateKey: string,
+  maxHits: number,
+  windowMs: number,
+  nowMs: number
+): Promise<{ allowed: boolean; retryAfterSeconds: number; currentRow: RateLimitRow | null }> {
+  const row = await db
+    .prepare('SELECT * FROM security_rate_limits WHERE rate_key = ? AND tenant_id = ? LIMIT 1')
+    .bind(rateKey, tenantId)
+    .first<RateLimitRow>()
+
+  if (row && nowMs - Number(row.window_start_ms) < windowMs && Number(row.hits) >= maxHits) {
+    const remainingMs = Number(row.window_start_ms) + windowMs - nowMs
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+      currentRow: row,
+    }
+  }
+
+  return { allowed: true, retryAfterSeconds: 0, currentRow: row ?? null }
+}
+
+function buildSlidingWindowUpsert(
+  db: D1Database,
+  tenantId: string,
+  rateKey: string,
+  scope: string,
+  currentRow: RateLimitRow | null,
+  windowMs: number,
+  nowMs: number
+): D1PreparedStatement {
+  const withinWindow = currentRow !== null && nowMs - Number(currentRow.window_start_ms) < windowMs
+  const nextHits = withinWindow ? Number(currentRow.hits) + 1 : 1
+  const nextWindowStart = withinWindow ? Number(currentRow.window_start_ms) : nowMs
+  const nowIso = new Date(nowMs).toISOString()
+
+  return db
+    .prepare(
+      `INSERT INTO security_rate_limits
+        (rate_key, tenant_id, scope, hits, window_start_ms, blocked_until_ms, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT(rate_key) DO UPDATE SET
+         hits = excluded.hits,
+         window_start_ms = excluded.window_start_ms,
+         blocked_until_ms = 0,
+         updated_at = excluded.updated_at`
+    )
+    .bind(rateKey, tenantId, scope, nextHits, nextWindowStart, nowIso)
+}
+
+/**
+ * Reconstruye y cotiza estrictamente en el servidor cada ítem del pedido usando
+ * exclusivamente `tenant.menu` y sus `customizationGroups`.
+ * Rechaza cantidades negativas/decimales/NaN, precios manipulados negativos/NaN,
+ * ítems inexistentes o de otro comercio, opciones inválidas y montos <= $0.
+ */
+function resolveAndPriceOrderItems(
+  tenant: TenantConfig,
+  rawItems: unknown
+):
+  | { ok: true; items: CartItem[]; total: number; itemCount: number }
+  | { ok: false; error: string } {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    return { ok: false, error: 'El pedido debe incluir al menos un producto.' }
+  }
+  if (rawItems.length > MAX_ORDER_ITEMS) {
+    return { ok: false, error: `Máximo ${MAX_ORDER_ITEMS} ítems por pedido.` }
+  }
+
+  const menuById = new Map(tenant.menu.map((item) => [item.id, item]))
+  const verifiedItems: CartItem[] = []
+
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== 'object') {
+      return { ok: false, error: 'Formato de producto inválido en el pedido.' }
+    }
+    const candidate = raw as Partial<CartItem> & { quantity?: unknown; unitPrice?: unknown }
+
+    const menuItemId = typeof candidate.menuItemId === 'string' ? candidate.menuItemId.trim() : ''
+    const menuItem = menuById.get(menuItemId)
+    if (!menuItem) {
+      return {
+        ok: false,
+        error: 'Uno o más productos no existen en la carta activa de este comercio.',
+      }
+    }
+
+    if (
+      typeof candidate.quantity !== 'number' ||
+      !Number.isInteger(candidate.quantity) ||
+      candidate.quantity < 1 ||
+      candidate.quantity > MAX_ITEM_QUANTITY
+    ) {
+      return {
+        ok: false,
+        error: `Cantidad inválida para "${menuItem.name}". Debe ser un entero entre 1 y ${MAX_ITEM_QUANTITY}.`,
+      }
+    }
+
+    if (candidate.unitPrice !== undefined) {
+      if (
+        typeof candidate.unitPrice !== 'number' ||
+        !Number.isFinite(candidate.unitPrice) ||
+        candidate.unitPrice < 0
+      ) {
+        return { ok: false, error: 'Monto de producto inválido.' }
+      }
+    }
+
+    const groups = menuItem.customizationGroups ?? []
+    const groupById = new Map(groups.map((g) => [g.id, g]))
+    const selectedByGroup = new Map<string, SelectedOption>()
+
+    if (candidate.options !== undefined) {
+      if (!Array.isArray(candidate.options)) {
+        return { ok: false, error: 'Opciones de producto con formato inválido.' }
+      }
+      for (const rawOpt of candidate.options) {
+        if (!rawOpt || typeof rawOpt !== 'object') {
+          return { ok: false, error: 'Opción de producto inválida.' }
+        }
+        const optCandidate = rawOpt as Partial<SelectedOption>
+        const groupId = typeof optCandidate.groupId === 'string' ? optCandidate.groupId.trim() : ''
+        const optionId =
+          typeof optCandidate.optionId === 'string' ? optCandidate.optionId.trim() : ''
+        const group = groupById.get(groupId)
+        if (!group) {
+          return {
+            ok: false,
+            error: `Opción de personalización inválida para "${menuItem.name}".`,
+          }
+        }
+        if (selectedByGroup.has(groupId)) {
+          return {
+            ok: false,
+            error: `Opción duplicada en "${group.label}" para "${menuItem.name}".`,
+          }
+        }
+        const serverOption = group.options.find((o) => o.id === optionId)
+        if (!serverOption) {
+          return {
+            ok: false,
+            error: `Variante no disponible en "${group.label}" para "${menuItem.name}".`,
+          }
+        }
+        selectedByGroup.set(groupId, {
+          groupId: group.id,
+          groupLabel: group.label,
+          optionId: serverOption.id,
+          optionLabel: serverOption.label,
+          priceDelta: serverOption.priceDelta,
+        })
+      }
+    }
+
+    // Completar grupos requeridos faltantes solo con su variante base sin recargo
+    for (const group of groups) {
+      if (group.required && !selectedByGroup.has(group.id)) {
+        const defaultOption = group.options[0]
+        if (!defaultOption || defaultOption.priceDelta !== 0) {
+          return {
+            ok: false,
+            error: `Seleccioná una opción en "${group.label}" para "${menuItem.name}".`,
+          }
+        }
+        selectedByGroup.set(group.id, {
+          groupId: group.id,
+          groupLabel: group.label,
+          optionId: defaultOption.id,
+          optionLabel: defaultOption.label,
+          priceDelta: defaultOption.priceDelta,
+        })
+      }
+    }
+
+    const verifiedOptions = Array.from(selectedByGroup.values())
+    const optionsDelta = verifiedOptions.reduce((sum, opt) => sum + opt.priceDelta, 0)
+    const serverUnitPrice = Math.round(menuItem.price + optionsDelta)
+
+    if (!Number.isSafeInteger(serverUnitPrice) || serverUnitPrice <= 0) {
+      return { ok: false, error: 'Error de configuración de precio del producto.' }
+    }
+
+    const cleanNotes =
+      typeof candidate.notes === 'string' ? candidate.notes.trim().slice(0, 240) : ''
+    const optSignature = verifiedOptions.map((o) => `${o.groupId}:${o.optionId}`).join('|')
+
+    verifiedItems.push({
+      cartKey: `${menuItem.id}::${optSignature}::${cleanNotes}`,
+      menuItemId: menuItem.id,
+      name: menuItem.name,
+      unitPrice: serverUnitPrice,
+      quantity: candidate.quantity,
+      image: menuItem.image,
+      options: verifiedOptions,
+      notes: cleanNotes,
+    })
+  }
+
+  const total = verifiedItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0)
+  const itemCount = verifiedItems.reduce((sum, item) => sum + item.quantity, 0)
+
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    return { ok: false, error: 'El total del pedido debe ser mayor a $0.' }
+  }
+
+  return { ok: true, items: verifiedItems, total, itemCount }
 }
 
 function generateSixDigitOtp(): string {
@@ -254,8 +684,7 @@ function buildOtpEmailHtml(tenant: TenantConfig, guestName: string, code: string
 </html>`
 }
 
-async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void> {
-  const tenant = resolveTenant(rawTenantId)
+async function seedTenantDemo(db: D1Database, tenant: TenantConfig): Promise<void> {
   const tenantId = tenant.id
   const now = new Date().toISOString()
 
@@ -335,6 +764,7 @@ async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void
     db.prepare('DELETE FROM club_members WHERE tenant_id = ?').bind(tenantId),
     db.prepare('DELETE FROM live_alerts WHERE tenant_id = ?').bind(tenantId),
     db.prepare('DELETE FROM otp_codes WHERE tenant_id = ?').bind(tenantId),
+    db.prepare('DELETE FROM idempotency_locks WHERE tenant_id = ?').bind(tenantId),
   ]
 
   for (let tableNum = 1; tableNum <= tenant.tableCount; tableNum++) {
@@ -391,11 +821,11 @@ async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void
       name: 'Camila Pereyra',
       whatsapp: '+54 9 3482 541290',
       email: 'camila.pereyra@gmail.com',
-      points: 80,
-      visits: 7,
+      points: 75,
+      visits: 9,
       joinedDaysAgo: 95,
       lastVisitDaysAgo: 3,
-      favoriteItem: 'Flat White',
+      favoriteItem: firstCoffee.name,
       redeemed: 1,
     },
     {
@@ -403,11 +833,11 @@ async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void
       name: 'Luciano Benítez',
       whatsapp: '+54 9 3482 612044',
       email: 'luciano.benitez@gmail.com',
-      points: 60,
-      visits: 5,
+      points: 52,
+      visits: 6,
       joinedDaysAgo: 120,
       lastVisitDaysAgo: 36,
-      favoriteItem: 'Tostón de Palta y Huevo Revuelto',
+      favoriteItem: brunchItem.name,
       redeemed: 1,
     },
     {
@@ -415,11 +845,11 @@ async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void
       name: 'Sofía Nardelli',
       whatsapp: '+54 9 3482 409812',
       email: 'sofia.nardelli@gmail.com',
-      points: 40,
-      visits: 3,
+      points: 38,
+      visits: 4,
       joinedDaysAgo: 88,
       lastVisitDaysAgo: 42,
-      favoriteItem: 'Bowl de Yogur Griego con Frutas y Granola',
+      favoriteItem: freshItem.name,
       redeemed: 0,
     },
     {
@@ -427,11 +857,11 @@ async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void
       name: 'Martín Sponton',
       whatsapp: '+54 9 3482 587321',
       email: 'martin.sponton@gmail.com',
-      points: 100,
-      visits: 9,
+      points: 125,
+      visits: 15,
       joinedDaysAgo: 140,
       lastVisitDaysAgo: 1,
-      favoriteItem: 'Capuchino Bohemia',
+      favoriteItem: firstCoffee.name,
       redeemed: 1,
     },
     {
@@ -439,11 +869,11 @@ async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void
       name: 'Valentina Cian',
       whatsapp: '+54 9 3482 663109',
       email: 'valentina.cian@gmail.com',
-      points: 20,
+      points: 18,
       visits: 2,
       joinedDaysAgo: 64,
       lastVisitDaysAgo: 33,
-      favoriteItem: 'Jugo Natural de Zanahoria y Naranja',
+      favoriteItem: sweetItem.name,
       redeemed: 0,
     },
   ]
@@ -476,26 +906,24 @@ async function seedTenantDemo(db: D1Database, rawTenantId: string): Promise<void
   await db.batch(statements)
 }
 
-async function ensureTenantInitialized(db: D1Database, rawTenantId: string): Promise<string> {
-  const tenant = resolveTenant(rawTenantId)
+async function ensureTenantInitialized(db: D1Database, tenant: TenantConfig): Promise<string> {
   const countRow = await db
     .prepare('SELECT COUNT(*) AS cnt FROM tables_state WHERE tenant_id = ?')
     .bind(tenant.id)
     .first<{ cnt: number }>()
 
   if (!countRow || Number(countRow.cnt) === 0) {
-    await seedTenantDemo(db, tenant.id)
+    await seedTenantDemo(db, tenant)
   }
   return tenant.id
 }
 
 async function loadTenantState(
   db: D1Database,
-  rawTenantId: string,
+  tenant: TenantConfig,
   options?: { includeClubMembers?: boolean }
 ): Promise<TenantRuntimeState> {
-  const tenant = resolveTenant(rawTenantId)
-  const tenantId = await ensureTenantInitialized(db, tenant.id)
+  const tenantId = await ensureTenantInitialized(db, tenant)
   const includeClubMembers = options?.includeClubMembers === true
 
   const batchQueries: D1PreparedStatement[] = [
@@ -556,6 +984,7 @@ async function loadTenantState(
 
   for (const row of tableRows) {
     const num = Number(row.table_number)
+    if (num < 1 || num > tenant.tableCount) continue
     tables[num] = {
       tableNumber: num,
       status: row.status,
@@ -571,6 +1000,7 @@ async function loadTenantState(
   for (const row of orderRows) {
     if (Number(row.is_closed) === 0) {
       const num = Number(row.table_number)
+      if (num < 1 || num > tenant.tableCount) continue
       const current = tables[num] ?? {
         tableNumber: num,
         status: 'occupied' as TableStatus,
@@ -616,7 +1046,7 @@ async function readJsonBody<T>(request: Request): Promise<T | null> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS })
+      return new Response(null, { status: 204, headers: SECURITY_HEADERS })
     }
 
     const url = new URL(request.url)
@@ -626,79 +1056,164 @@ export default {
       return errorResponse('Ruta de API no encontrada', 404)
     }
 
-    const rawTenantId = decodeURIComponent(segments[1]).toLowerCase()
-    const tenant = resolveTenant(rawTenantId)
+    const rawTenantId = decodeURIComponent(segments[1]).trim().toLowerCase()
+    const tenant = getTenantExact(rawTenantId)
+    if (!tenant) {
+      return errorResponse('Comercio no encontrado', 404)
+    }
+
     const tenantId = tenant.id
     const resource = segments[2]
+    const clientIp = extractClientIp(request)
 
     try {
-      // POST /api/:tenantId/admin/verify-pin
+      // POST /api/:tenantId/admin/verify-pin (Rate limited: 5 fallos => 5 min bloqueo en D1)
       if (
         resource === 'admin' &&
         segments.length === 4 &&
         segments[3] === 'verify-pin' &&
         request.method === 'POST'
       ) {
+        const nowMs = Date.now()
+        const lock = await checkAdminPinLockout(env.DB, tenantId, clientIp, nowMs)
+        if (lock.locked) {
+          const mins = Math.max(1, Math.ceil(lock.retryAfterSeconds / 60))
+          return errorResponse(
+            `Demasiados intentos fallidos. Esperá ${mins} ${mins === 1 ? 'minuto' : 'minutos'} antes de volver a intentar.`,
+            429,
+            { retryAfterSeconds: lock.retryAfterSeconds, attemptsRemaining: 0 },
+            { 'Retry-After': String(lock.retryAfterSeconds) }
+          )
+        }
+
         const body = await readJsonBody<{ pin?: string }>(request)
         const candidatePin =
           typeof body?.pin === 'string' && body.pin.trim().length > 0
             ? body.pin
             : request.headers.get('X-Admin-Pin')
 
-        const valid = await verifyAdminPinValue(candidatePin, tenant.adminPin)
+        const valid = await verifyAdminPinValue(candidatePin, getExpectedAdminPin(tenant, env))
         if (!valid) {
-          return jsonResponse({ ok: false, error: 'PIN incorrecto' }, 401)
+          const failure = await recordAdminPinFailure(env.DB, tenantId, clientIp, nowMs)
+          if (failure.locked) {
+            return errorResponse(
+              'Demasiados intentos fallidos. Acceso bloqueado durante 5 minutos.',
+              429,
+              { retryAfterSeconds: failure.retryAfterSeconds, attemptsRemaining: 0 },
+              { 'Retry-After': String(failure.retryAfterSeconds) }
+            )
+          }
+          return jsonResponse(
+            {
+              ok: false,
+              error: `PIN incorrecto. Te quedan ${failure.attemptsRemaining} ${failure.attemptsRemaining === 1 ? 'intento' : 'intentos'}.`,
+              attemptsRemaining: failure.attemptsRemaining,
+            },
+            401
+          )
         }
+
+        await clearAdminPinFailures(env.DB, tenantId, clientIp)
         return jsonResponse({ ok: true })
       }
 
       // GET /api/:tenantId/state
       if (resource === 'state' && segments.length === 3 && request.method === 'GET') {
-        const isAdmin = await hasValidAdminHeader(request, tenant)
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
+        const isAdmin = await hasValidAdminHeader(request, env, tenant)
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
         return jsonResponse(state)
       }
 
-      // POST /api/:tenantId/orders (público; suma puntos automáticos si hay sesión verificada)
+      // POST /api/:tenantId/orders (Precios 100% desde servidor + anti-duplicado < 3s + puntos loyaltyConfig)
       if (resource === 'orders' && segments.length === 3 && request.method === 'POST') {
-        await ensureTenantInitialized(env.DB, tenantId)
+        await ensureTenantInitialized(env.DB, tenant)
         const body = await readJsonBody<{
-          tableNumber?: number
-          items?: CartItem[]
-          customerName?: string
-          id?: string
-          clubSessionToken?: string
+          tableNumber?: unknown
+          items?: unknown
+          customerName?: unknown
+          idempotencyKey?: unknown
+          clubSessionToken?: unknown
         }>(request)
 
-        if (!body || !Array.isArray(body.items) || body.items.length === 0) {
-          return errorResponse('El pedido debe incluir al menos un producto.')
+        if (!body) {
+          return errorResponse('Cuerpo del pedido inválido.')
         }
 
-        const tableNumber = Number(body.tableNumber)
-        if (!Number.isInteger(tableNumber) || tableNumber < 1 || tableNumber > 30) {
-          return errorResponse('Número de mesa inválido.')
+        const tableNumber = parseTableNumber(body.tableNumber, tenant.tableCount)
+        if (tableNumber === null) {
+          return errorResponse(
+            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+          )
         }
 
-        const sanitizedItems: CartItem[] = body.items
-          .filter((item) => item && typeof item.name === 'string' && Number(item.quantity) > 0)
-          .map((item) => ({
-            cartKey: String(item.cartKey || item.menuItemId || crypto.randomUUID()),
-            menuItemId: String(item.menuItemId || ''),
-            name: item.name.trim().slice(0, 140),
-            unitPrice: Math.max(0, Math.round(Number(item.unitPrice) || 0)),
-            quantity: Math.min(50, Math.max(1, Math.round(Number(item.quantity) || 1))),
-            image: typeof item.image === 'string' ? item.image : '',
-            options: Array.isArray(item.options) ? item.options : [],
-            notes: typeof item.notes === 'string' ? item.notes.trim().slice(0, 240) : '',
-          }))
-
-        if (sanitizedItems.length === 0) {
-          return errorResponse('Los productos del pedido no son válidos.')
+        const priced = resolveAndPriceOrderItems(tenant, body.items)
+        if (!priced.ok) {
+          return errorResponse(priced.error, 400)
         }
 
-        const total = sanitizedItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0)
-        const itemCount = sanitizedItems.reduce((sum, item) => sum + item.quantity, 0)
-        const now = new Date().toISOString()
+        const nowMs = Date.now()
+        const now = new Date(nowMs).toISOString()
+
+        const idempotencyKey =
+          sanitizeIdempotencyKey(request.headers.get('X-Idempotency-Key')) ??
+          sanitizeIdempotencyKey(body.idempotencyKey)
+
+        // 1. Replay idempotente si el cliente reintentó exactamente el mismo pedido tras un corte de red
+        if (idempotencyKey) {
+          const idemLockKey = `order_idem:${tenantId}:${idempotencyKey}`
+          const existingIdem = await env.DB.prepare(
+            `SELECT * FROM idempotency_locks
+             WHERE lock_key = ? AND tenant_id = ? AND expires_at_ms > ?
+             LIMIT 1`
+          )
+            .bind(idemLockKey, tenantId, nowMs)
+            .first<IdempotencyLockRow>()
+
+          if (existingIdem?.response_json) {
+            try {
+              const cached = JSON.parse(existingIdem.response_json) as Record<string, unknown>
+              return jsonResponse({ ...cached, ok: true, idempotentReplay: true }, 200)
+            } catch {
+              // Continuar si el JSON almacenado estuviera vacío
+            }
+          }
+        }
+
+        // 2. Protección contra pedidos duplicados accidentales (< 3 segundos en la misma mesa)
+        const duplicateCutoffIso = new Date(nowMs - ORDER_DUPLICATE_WINDOW_MS).toISOString()
+        const recentTableOrder = await env.DB.prepare(
+          `SELECT id, created_at FROM orders
+           WHERE tenant_id = ? AND table_number = ? AND total > 0 AND created_at >= ?
+           ORDER BY created_at DESC
+           LIMIT 1`
+        )
+          .bind(tenantId, tableNumber, duplicateCutoffIso)
+          .first<{ id: string; created_at: string }>()
+
+        if (recentTableOrder) {
+          return errorResponse(
+            'Ya recibimos tu pedido recién. Esperá unos segundos antes de enviar otro.',
+            409,
+            { duplicate: true }
+          )
+        }
+
+        const burstLockKey = `order_burst:${tenantId}:${tableNumber}:${Math.floor(nowMs / ORDER_DUPLICATE_WINDOW_MS)}`
+        const burstInsert = await env.DB.prepare(
+          `INSERT OR IGNORE INTO idempotency_locks
+            (lock_key, tenant_id, scope, response_json, expires_at_ms, created_at)
+           VALUES (?, ?, 'order_burst', NULL, ?, ?)`
+        )
+          .bind(burstLockKey, tenantId, nowMs + ORDER_DUPLICATE_WINDOW_MS, now)
+          .run()
+
+        if (!burstInsert.meta || Number(burstInsert.meta.changes) === 0) {
+          return errorResponse(
+            'Ya recibimos tu pedido recién. Esperá unos segundos antes de enviar otro.',
+            409,
+            { duplicate: true }
+          )
+        }
 
         const clubSessionToken =
           (typeof body.clubSessionToken === 'string' && body.clubSessionToken.trim()) ||
@@ -726,10 +1241,8 @@ export default {
         ])
 
         const nextNum = 101 + Number(countRow?.cnt ?? 0)
-        const orderId =
-          typeof body.id === 'string' && body.id.trim().length > 3
-            ? body.id.trim().slice(0, 40)
-            : `ORD-${tenantId.slice(0, 3).toUpperCase()}-${nextNum}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`
+        // ID generado 100% en el servidor con prefijo del comercio (evita colisiones multi-tenant)
+        const orderId = `ORD-${tenantId.slice(0, 3).toUpperCase()}-${nextNum}-${crypto.randomUUID().slice(0, 4).toUpperCase()}`
 
         const customerName =
           typeof body.customerName === 'string' && body.customerName.trim().length > 0
@@ -744,7 +1257,7 @@ export default {
             : 'occupied'
 
         const alertId = `alert_${crypto.randomUUID()}`
-        const alertMsg = `Mesa ${tableNumber} envió un pedido (${itemCount} ${itemCount === 1 ? 'ítem' : 'ítems'})`
+        const alertMsg = `Mesa ${tableNumber} envió un pedido (${priced.itemCount} ${priced.itemCount === 1 ? 'ítem' : 'ítems'})`
 
         const batchStatements: D1PreparedStatement[] = [
           env.DB.prepare(
@@ -754,8 +1267,8 @@ export default {
             orderId,
             tenantId,
             tableNumber,
-            JSON.stringify(sanitizedItems),
-            total,
+            JSON.stringify(priced.items),
+            priced.total,
             customerName,
             now,
             now
@@ -771,13 +1284,17 @@ export default {
             `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
              VALUES (?, ?, 'order', ?, ?, 0, ?)`
           ).bind(alertId, tenantId, tableNumber, alertMsg, now),
+          env.DB.prepare(
+            'DELETE FROM idempotency_locks WHERE tenant_id = ? AND expires_at_ms < ?'
+          ).bind(tenantId, nowMs),
         ]
 
         let pointsEarned: number | undefined
         let updatedMember: ClubMember | undefined
 
-        if (matchedMemberRow) {
-          pointsEarned = total >= 1000 ? Math.floor(total / 1000) : 0
+        if (matchedMemberRow && priced.total > 0) {
+          const arsPerPoint = Math.max(1, Math.round(tenant.loyaltyConfig.arsPerPoint))
+          pointsEarned = priced.total >= arsPerPoint ? Math.floor(priced.total / arsPerPoint) : 0
           batchStatements.push(
             env.DB.prepare(
               `UPDATE club_members
@@ -799,8 +1316,8 @@ export default {
           id: orderId,
           tenantId,
           tableNumber,
-          items: sanitizedItems,
-          total,
+          items: priced.items,
+          total: priced.total,
           status: 'new',
           createdAt: now,
           updatedAt: now,
@@ -808,29 +1325,49 @@ export default {
           ...(pointsEarned !== undefined ? { pointsEarned } : {}),
         }
 
-        const isAdmin = await hasValidAdminHeader(request, tenant)
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
-        return jsonResponse(
-          {
-            order,
-            ...(pointsEarned !== undefined ? { pointsEarned } : {}),
-            ...(updatedMember ? { member: updatedMember } : {}),
-            state,
-          },
-          201
-        )
+        const isAdmin = await hasValidAdminHeader(request, env, tenant)
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+        const responseBody = {
+          ok: true,
+          order,
+          ...(pointsEarned !== undefined ? { pointsEarned } : {}),
+          ...(updatedMember ? { member: updatedMember } : {}),
+          state,
+        }
+
+        if (idempotencyKey) {
+          const idemLockKey = `order_idem:${tenantId}:${idempotencyKey}`
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO idempotency_locks
+              (lock_key, tenant_id, scope, response_json, expires_at_ms, created_at)
+             VALUES (?, ?, 'order_idem', ?, ?, ?)`
+          )
+            .bind(
+              idemLockKey,
+              tenantId,
+              JSON.stringify({
+                order,
+                ...(pointsEarned !== undefined ? { pointsEarned } : {}),
+                ...(updatedMember ? { member: updatedMember } : {}),
+              }),
+              nowMs + IDEMPOTENCY_TTL_MS,
+              now
+            )
+            .run()
+        }
+
+        return jsonResponse(responseBody, 201)
       }
 
-      // PATCH/POST/PUT /api/:tenantId/orders/:orderId/status (Protegido con X-Admin-Pin)
+      // PATCH/POST/PUT /api/:tenantId/orders/:orderId/status (Protegido con X-Admin-Pin + rate limit)
       if (
         resource === 'orders' &&
         segments.length === 5 &&
         segments[4] === 'status' &&
         (request.method === 'PATCH' || request.method === 'POST' || request.method === 'PUT')
       ) {
-        if (!(await hasValidAdminHeader(request, tenant))) {
-          return unauthorizedAdminResponse()
-        }
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
 
         const orderId = decodeURIComponent(segments[3])
         const body = await readJsonBody<{ status?: OrderStatus }>(request)
@@ -839,13 +1376,17 @@ export default {
         }
 
         const now = new Date().toISOString()
-        await env.DB.prepare(
+        const updateRes = await env.DB.prepare(
           'UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?'
         )
           .bind(body.status, now, orderId, tenantId)
           .run()
 
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: true })
+        if (!updateRes.meta || Number(updateRes.meta.changes) === 0) {
+          return errorResponse('Comanda no encontrada en este comercio.', 404)
+        }
+
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
         return jsonResponse({ ok: true, state })
       }
 
@@ -856,10 +1397,12 @@ export default {
         segments[4] === 'call-waiter' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenantId)
-        const tableNumber = Number(segments[3])
-        if (!Number.isInteger(tableNumber) || tableNumber < 1 || tableNumber > 30) {
-          return errorResponse('Número de mesa inválido.')
+        await ensureTenantInitialized(env.DB, tenant)
+        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        if (tableNumber === null) {
+          return errorResponse(
+            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+          )
         }
 
         const now = new Date().toISOString()
@@ -890,8 +1433,8 @@ export default {
           ).bind(alertId, tenantId, tableNumber, message, now),
         ])
 
-        const isAdmin = await hasValidAdminHeader(request, tenant)
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
+        const isAdmin = await hasValidAdminHeader(request, env, tenant)
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
         return jsonResponse({ ok: true, alert: createdAlert, state })
       }
 
@@ -902,10 +1445,12 @@ export default {
         segments[4] === 'request-bill' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenantId)
-        const tableNumber = Number(segments[3])
-        if (!Number.isInteger(tableNumber) || tableNumber < 1 || tableNumber > 30) {
-          return errorResponse('Número de mesa inválido.')
+        await ensureTenantInitialized(env.DB, tenant)
+        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        if (tableNumber === null) {
+          return errorResponse(
+            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+          )
         }
 
         const body = await readJsonBody<{ paymentMethod?: PaymentMethod }>(request)
@@ -943,8 +1488,8 @@ export default {
           ).bind(alertId, tenantId, tableNumber, message, now),
         ])
 
-        const isAdmin = await hasValidAdminHeader(request, tenant)
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
+        const isAdmin = await hasValidAdminHeader(request, env, tenant)
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
         return jsonResponse({ ok: true, alert: createdAlert, state })
       }
 
@@ -954,14 +1499,15 @@ export default {
         segments.length === 4 &&
         (request.method === 'PATCH' || request.method === 'POST' || request.method === 'PUT')
       ) {
-        if (!(await hasValidAdminHeader(request, tenant))) {
-          return unauthorizedAdminResponse()
-        }
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenantId)
-        const tableNumber = Number(segments[3])
-        if (!Number.isInteger(tableNumber) || tableNumber < 1 || tableNumber > 30) {
-          return errorResponse('Número de mesa inválido.')
+        await ensureTenantInitialized(env.DB, tenant)
+        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        if (tableNumber === null) {
+          return errorResponse(
+            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+          )
         }
 
         const body = await readJsonBody<{
@@ -1092,11 +1638,11 @@ export default {
           return errorResponse('Acción de mesa no soportada.')
         }
 
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: true })
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
         return jsonResponse({ ok: true, alert: createdAlert, state })
       }
 
-      // POST /api/:tenantId/club/send-code (2FA por Email via Google Apps Script / Resend + Smart Fallback)
+      // POST /api/:tenantId/club/send-code (Rate limit 3 cada 10 min por email/IP + invalida códigos previos)
       if (
         resource === 'club' &&
         segments.length === 4 &&
@@ -1126,23 +1672,100 @@ export default {
           )
         }
 
+        const nowMs = Date.now()
+        const emailLimitKey = `otp_email:${tenantId}:${normalizedEmail}`
+        const ipLimitKey = `otp_ip:${tenantId}:${clientIp}`
+
+        const [emailLimit, ipLimit] = await Promise.all([
+          checkSlidingWindowLimit(
+            env.DB,
+            tenantId,
+            emailLimitKey,
+            OTP_SEND_MAX_PER_WINDOW,
+            OTP_SEND_WINDOW_MS,
+            nowMs
+          ),
+          checkSlidingWindowLimit(
+            env.DB,
+            tenantId,
+            ipLimitKey,
+            OTP_SEND_MAX_PER_WINDOW,
+            OTP_SEND_WINDOW_MS,
+            nowMs
+          ),
+        ])
+
+        if (!emailLimit.allowed || !ipLimit.allowed) {
+          const retryAfter = Math.max(emailLimit.retryAfterSeconds, ipLimit.retryAfterSeconds)
+          const mins = Math.max(1, Math.ceil(retryAfter / 60))
+          return jsonResponse(
+            {
+              ok: false,
+              sent: false,
+              retryAfterSeconds: retryAfter,
+              error: `Límite de envíos alcanzado (máx. ${OTP_SEND_MAX_PER_WINDOW} códigos cada 10 minutos). Probá en ${mins} ${mins === 1 ? 'minuto' : 'minutos'}.`,
+            },
+            429,
+            { 'Retry-After': String(retryAfter) }
+          )
+        }
+
         const code = generateSixDigitOtp()
-        const now = new Date().toISOString()
-        const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60_000).toISOString()
+        const now = new Date(nowMs).toISOString()
+        const expiresAt = new Date(nowMs + OTP_EXPIRY_MINUTES * 60_000).toISOString()
         const otpId = `otp_${crypto.randomUUID()}`
 
-        await env.DB.prepare(
-          `INSERT INTO otp_codes (id, tenant_id, email, name, whatsapp, code, expires_at, consumed, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-        )
-          .bind(otpId, tenantId, normalizedEmail, cleanName, cleanWhatsapp || null, code, expiresAt, now)
-          .run()
+        // Invalidar códigos previos activos del mismo email/comercio, emitir el nuevo y registrar rate limit
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE otp_codes
+             SET consumed = 1
+             WHERE tenant_id = ? AND lower(email) = ? AND consumed = 0`
+          ).bind(tenantId, normalizedEmail),
+          env.DB.prepare(
+            `INSERT INTO otp_codes
+              (id, tenant_id, email, name, whatsapp, code, expires_at, consumed, failed_attempts, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`
+          ).bind(
+            otpId,
+            tenantId,
+            normalizedEmail,
+            cleanName,
+            cleanWhatsapp || null,
+            code,
+            expiresAt,
+            now
+          ),
+          buildSlidingWindowUpsert(
+            env.DB,
+            tenantId,
+            emailLimitKey,
+            'otp_send_email',
+            emailLimit.currentRow,
+            OTP_SEND_WINDOW_MS,
+            nowMs
+          ),
+          buildSlidingWindowUpsert(
+            env.DB,
+            tenantId,
+            ipLimitKey,
+            'otp_send_ip',
+            ipLimit.currentRow,
+            OTP_SEND_WINDOW_MS,
+            nowMs
+          ),
+        ])
 
         const emailHtml = buildOtpEmailHtml(tenant, cleanName, code)
         const appsScriptUrl =
           typeof env.APPS_SCRIPT_MAIL_URL === 'string' ? env.APPS_SCRIPT_MAIL_URL.trim() : ''
+        const runtimeEnv = env as WorkerEnv
+        const appsScriptSecret =
+          typeof runtimeEnv.APPS_SCRIPT_MAIL_SECRET === 'string'
+            ? runtimeEnv.APPS_SCRIPT_MAIL_SECRET.trim()
+            : ''
 
-        if (appsScriptUrl) {
+        if (appsScriptUrl && appsScriptSecret) {
           try {
             const scriptRes = await fetch(appsScriptUrl, {
               method: 'POST',
@@ -1151,7 +1774,7 @@ export default {
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({
-                secret: 'BOHEMIA_2026_SECRET',
+                secret: appsScriptSecret,
                 to: normalizedEmail,
                 subject: `Tu código de acceso · ${tenant.name}`,
                 html: emailHtml,
@@ -1209,7 +1832,7 @@ export default {
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({
-                from: 'Bohemia Café <onboarding@resend.dev>',
+                from: `${tenant.name} <onboarding@resend.dev>`,
                 to: [normalizedEmail],
                 subject: `Tu código de acceso a ${tenant.club.name}: ${code}`,
                 html: emailHtml,
@@ -1275,9 +1898,9 @@ export default {
 
         console.log(
           JSON.stringify({
-            event: 'resend_fallback',
-            status: 0,
-            reason: 'no_api_key',
+            event: 'otp_demo_fallback',
+            tenantId,
+            reason: appsScriptUrl && !appsScriptSecret ? 'missing_apps_script_secret' : 'no_mail_provider',
           })
         )
         return jsonResponse({
@@ -1289,14 +1912,14 @@ export default {
         })
       }
 
-      // POST /api/:tenantId/club/verify-code
+      // POST /api/:tenantId/club/verify-code (Máx 5 intentos fallidos por código + bono welcomeBonusPoints)
       if (
         resource === 'club' &&
         segments.length === 4 &&
         segments[3] === 'verify-code' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenantId)
+        await ensureTenantInitialized(env.DB, tenant)
         const body = await readJsonBody<{ email?: string; code?: string }>(request)
         const normalizedEmail = (body?.email ?? '').trim().toLowerCase()
         const cleanCode = (body?.code ?? '').replace(/\D/g, '').trim()
@@ -1307,19 +1930,80 @@ export default {
 
         const otpRow = await env.DB.prepare(
           `SELECT * FROM otp_codes
-           WHERE tenant_id = ? AND lower(email) = ? AND code = ? AND consumed = 0
+           WHERE tenant_id = ? AND lower(email) = ? AND consumed = 0
            ORDER BY created_at DESC
            LIMIT 1`
         )
-          .bind(tenantId, normalizedEmail, cleanCode)
+          .bind(tenantId, normalizedEmail)
           .first<OtpCodeRow>()
 
         if (!otpRow) {
-          return errorResponse('El código ingresado es incorrecto o ya fue utilizado.')
+          return errorResponse('No hay un código activo para este email. Solicitá uno nuevo.')
         }
 
         if (new Date(otpRow.expires_at).getTime() < Date.now()) {
+          await env.DB.prepare(
+            'UPDATE otp_codes SET consumed = 1 WHERE id = ? AND tenant_id = ?'
+          )
+            .bind(otpRow.id, tenantId)
+            .run()
           return errorResponse('El código venció. Pedí un código nuevo para continuar.')
+        }
+
+        const currentFailures = Number(otpRow.failed_attempts ?? 0)
+        if (currentFailures >= OTP_MAX_VERIFY_ATTEMPTS) {
+          await env.DB.prepare(
+            'UPDATE otp_codes SET consumed = 1 WHERE id = ? AND tenant_id = ?'
+          )
+            .bind(otpRow.id, tenantId)
+            .run()
+          return errorResponse(
+            `Superaste el máximo de ${OTP_MAX_VERIFY_ATTEMPTS} intentos para este código. Solicitá uno nuevo.`,
+            429,
+            { attemptsRemaining: 0 }
+          )
+        }
+
+        const codeMatches = await timingSafeEqualString(cleanCode, otpRow.code)
+        if (!codeMatches) {
+          const nextFailures = currentFailures + 1
+          const exhausted = nextFailures >= OTP_MAX_VERIFY_ATTEMPTS
+          await env.DB.prepare(
+            `UPDATE otp_codes
+             SET failed_attempts = failed_attempts + 1,
+                 consumed = CASE WHEN failed_attempts + 1 >= ? THEN 1 ELSE consumed END
+             WHERE id = ? AND tenant_id = ? AND consumed = 0`
+          )
+            .bind(OTP_MAX_VERIFY_ATTEMPTS, otpRow.id, tenantId)
+            .run()
+
+          if (exhausted) {
+            return errorResponse(
+              `Superaste el máximo de ${OTP_MAX_VERIFY_ATTEMPTS} intentos. El código fue invalidado; solicitá uno nuevo.`,
+              429,
+              { attemptsRemaining: 0 }
+            )
+          }
+
+          const remaining = OTP_MAX_VERIFY_ATTEMPTS - nextFailures
+          return errorResponse(
+            `Código incorrecto. Te ${remaining === 1 ? 'queda' : 'quedan'} ${remaining} ${remaining === 1 ? 'intento' : 'intentos'}.`,
+            400,
+            { attemptsRemaining: remaining }
+          )
+        }
+
+        // Consumo atómico del OTP para impedir reutilización concurrente
+        const consumeRes = await env.DB.prepare(
+          `UPDATE otp_codes
+           SET consumed = 1
+           WHERE id = ? AND tenant_id = ? AND consumed = 0 AND failed_attempts < ?`
+        )
+          .bind(otpRow.id, tenantId, OTP_MAX_VERIFY_ATTEMPTS)
+          .run()
+
+        if (!consumeRes.meta || Number(consumeRes.meta.changes) === 0) {
+          return errorResponse('El código ya fue utilizado o invalidado. Solicitá uno nuevo.')
         }
 
         const now = new Date().toISOString()
@@ -1358,11 +2042,12 @@ export default {
           )
         } else {
           const favoriteItem = tenant.menu[0]?.name ?? 'Flat White'
+          const welcomePoints = Math.max(0, Math.round(tenant.loyaltyConfig.welcomeBonusPoints))
           statements.push(
             env.DB.prepare(
               `INSERT INTO club_members
                 (id, tenant_id, name, whatsapp, email, session_token, verified, points, coupon, visits, favorite_item, welcome_coupon_redeemed, last_visit_at, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, 1, 20, ?, 1, ?, 0, ?, ?)`
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, 0, ?, ?)`
             ).bind(
               memberId,
               tenantId,
@@ -1370,6 +2055,7 @@ export default {
               finalWhatsapp,
               normalizedEmail,
               sessionToken,
+              welcomePoints,
               tenant.club.welcomeCouponCode,
               favoriteItem,
               now,
@@ -1397,8 +2083,8 @@ export default {
           return errorResponse('No se pudo cargar el perfil del socio.', 500)
         }
 
-        const isAdmin = await hasValidAdminHeader(request, tenant)
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
+        const isAdmin = await hasValidAdminHeader(request, env, tenant)
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
         return jsonResponse({
           ok: true,
           sessionToken,
@@ -1407,7 +2093,7 @@ export default {
         })
       }
 
-      // GET /api/:tenantId/club/me (Autenticado vía X-Club-Session)
+      // GET /api/:tenantId/club/me (Autenticado vía X-Club-Session, estrictamente aislado por tenant_id)
       if (
         resource === 'club' &&
         segments.length === 4 &&
@@ -1437,18 +2123,19 @@ export default {
         })
       }
 
-      // POST /api/:tenantId/club/redeem (Canje real de premios a comanda $0 en D1)
+      // POST /api/:tenantId/club/redeem (Canje atómico con bloqueo anti-doble toque + $0 sin suma de puntos)
       if (
         resource === 'club' &&
         segments.length === 4 &&
         segments[3] === 'redeem' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenantId)
+        await ensureTenantInitialized(env.DB, tenant)
         const body = await readJsonBody<{
           sessionToken?: string
           rewardId?: string
-          tableNumber?: number
+          tableNumber?: unknown
+          idempotencyKey?: unknown
         }>(request)
 
         const sessionToken =
@@ -1472,22 +2159,87 @@ export default {
           return jsonResponse({ ok: false, error: 'Sesión expirada' }, 401)
         }
 
-        const reward = tenant.club.rewards.find((r) => r.id === body?.rewardId)
-        if (!reward) {
-          return errorResponse('Premio no encontrado.')
+        const rewardId = typeof body?.rewardId === 'string' ? body.rewardId.trim() : ''
+        const reward = tenant.loyaltyConfig.rewards.find((r) => r.id === rewardId)
+        if (!reward || !Number.isInteger(reward.pointsCost) || reward.pointsCost <= 0) {
+          return errorResponse('Premio no encontrado en este comercio.')
+        }
+
+        const tableNumber = parseTableNumber(body?.tableNumber, tenant.tableCount)
+        if (tableNumber === null) {
+          return errorResponse(
+            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+          )
         }
 
         if (Number(memberRow.points) < reward.pointsCost) {
-          return errorResponse('Te faltan puntos para canjear este premio')
+          return errorResponse('Te faltan puntos para canjear este premio.')
         }
 
-        const parsedTable = Number(body?.tableNumber)
-        const tableNumber =
-          Number.isInteger(parsedTable) && parsedTable >= 1 && parsedTable <= 30 ? parsedTable : 4
+        const nowMs = Date.now()
+        const now = new Date(nowMs).toISOString()
+        const idempotencyKey =
+          sanitizeIdempotencyKey(request.headers.get('X-Idempotency-Key')) ??
+          sanitizeIdempotencyKey(body?.idempotencyKey)
 
-        const now = new Date().toISOString()
+        // 1. Replay idempotente si el cliente reintentó el mismo canje
+        if (idempotencyKey) {
+          const idemKey = `redeem_idem:${tenantId}:${memberRow.id}:${idempotencyKey}`
+          const existingIdem = await env.DB.prepare(
+            `SELECT * FROM idempotency_locks
+             WHERE lock_key = ? AND tenant_id = ? AND expires_at_ms > ?
+             LIMIT 1`
+          )
+            .bind(idemKey, tenantId, nowMs)
+            .first<IdempotencyLockRow>()
 
-        // Descuento atómico con guarda points >= pointsCost para evitar doble canje concurrente
+          if (existingIdem?.response_json) {
+            try {
+              const cached = JSON.parse(existingIdem.response_json) as Record<string, unknown>
+              return jsonResponse({ ...cached, ok: true, idempotentReplay: true }, 200)
+            } catch {
+              // Continuar si el caché no tiene JSON válido
+            }
+          }
+        }
+
+        // 2. Bloqueo atómico en SQLite contra doble toque simultáneo (ventana de 5 segundos)
+        const recentRedeemCutoff = new Date(nowMs - REDEEM_DUPLICATE_WINDOW_MS).toISOString()
+        const recentRedeemOrder = await env.DB.prepare(
+          `SELECT id FROM orders
+           WHERE tenant_id = ? AND table_number = ? AND total = 0 AND customer_name = ? AND created_at >= ?
+           ORDER BY created_at DESC
+           LIMIT 1`
+        )
+          .bind(tenantId, tableNumber, memberRow.name, recentRedeemCutoff)
+          .first<{ id: string }>()
+
+        if (recentRedeemOrder) {
+          return errorResponse(
+            'Tu canje ya está en proceso. Esperá unos segundos antes de canjear de nuevo.',
+            409,
+            { duplicate: true }
+          )
+        }
+
+        const burstLockKey = `redeem_burst:${tenantId}:${memberRow.id}:${reward.id}:${Math.floor(nowMs / REDEEM_DUPLICATE_WINDOW_MS)}`
+        const burstLock = await env.DB.prepare(
+          `INSERT OR IGNORE INTO idempotency_locks
+            (lock_key, tenant_id, scope, response_json, expires_at_ms, created_at)
+           VALUES (?, ?, 'redeem_burst', NULL, ?, ?)`
+        )
+          .bind(burstLockKey, tenantId, nowMs + REDEEM_DUPLICATE_WINDOW_MS, now)
+          .run()
+
+        if (!burstLock.meta || Number(burstLock.meta.changes) === 0) {
+          return errorResponse(
+            'Tu canje ya está en proceso. Esperá unos segundos antes de canjear de nuevo.',
+            409,
+            { duplicate: true }
+          )
+        }
+
+        // 3. Descuento atómico con guarda `points >= pointsCost` y sin sumar puntos ni visitas
         const deductRes = await env.DB.prepare(
           `UPDATE club_members
            SET points = points - ?, last_visit_at = ?
@@ -1497,17 +2249,13 @@ export default {
           .run()
 
         if (!deductRes.meta || Number(deductRes.meta.changes) === 0) {
-          return errorResponse('Te faltan puntos para canjear este premio')
+          await env.DB.prepare(
+            'DELETE FROM idempotency_locks WHERE lock_key = ? AND tenant_id = ?'
+          )
+            .bind(burstLockKey, tenantId)
+            .run()
+          return errorResponse('Te faltan puntos para canjear este premio.')
         }
-
-        const existingTable = await env.DB.prepare(
-          'SELECT status FROM tables_state WHERE tenant_id = ? AND table_number = ?'
-        )
-          .bind(tenantId, tableNumber)
-          .first<{ status: TableStatus }>()
-
-        const nextTableStatus: TableStatus =
-          !existingTable || existingTable.status === 'free' ? 'occupied' : existingTable.status
 
         const orderId = `CANJE-${tenantId.slice(0, 3).toUpperCase()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`
         const contactInfo = memberRow.email || memberRow.whatsapp || 'Socio verificado'
@@ -1524,31 +2272,56 @@ export default {
         const alertId = `alert_${crypto.randomUUID()}`
         const alertMsg = `Mesa ${tableNumber} · 🎁 CANJE CLUB: ${reward.title} — ${memberRow.name}`
 
-        await env.DB.batch([
-          env.DB.prepare(
-            `INSERT INTO orders (id, tenant_id, table_number, items_json, total, status, customer_name, is_closed, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 0, 'new', ?, 0, ?, ?)`
-          ).bind(
-            orderId,
-            tenantId,
-            tableNumber,
-            JSON.stringify([rewardItem]),
-            memberRow.name,
-            now,
-            now
-          ),
-          env.DB.prepare(
-            `INSERT INTO tables_state (tenant_id, table_number, status, updated_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(tenant_id, table_number) DO UPDATE SET
-               status = excluded.status,
-               updated_at = excluded.updated_at`
-          ).bind(tenantId, tableNumber, nextTableStatus, now),
-          env.DB.prepare(
-            `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
-             VALUES (?, ?, 'order', ?, ?, 0, ?)`
-          ).bind(alertId, tenantId, tableNumber, alertMsg, now),
-        ])
+        try {
+          const existingTable = await env.DB.prepare(
+            'SELECT status FROM tables_state WHERE tenant_id = ? AND table_number = ?'
+          )
+            .bind(tenantId, tableNumber)
+            .first<{ status: TableStatus }>()
+
+          const nextTableStatus: TableStatus =
+            !existingTable || existingTable.status === 'free' ? 'occupied' : existingTable.status
+
+          await env.DB.batch([
+            env.DB.prepare(
+              `INSERT INTO orders (id, tenant_id, table_number, items_json, total, status, customer_name, is_closed, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 0, 'new', ?, 0, ?, ?)`
+            ).bind(
+              orderId,
+              tenantId,
+              tableNumber,
+              JSON.stringify([rewardItem]),
+              memberRow.name,
+              now,
+              now
+            ),
+            env.DB.prepare(
+              `INSERT INTO tables_state (tenant_id, table_number, status, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(tenant_id, table_number) DO UPDATE SET
+                 status = excluded.status,
+                 updated_at = excluded.updated_at`
+            ).bind(tenantId, tableNumber, nextTableStatus, now),
+            env.DB.prepare(
+              `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
+               VALUES (?, ?, 'order', ?, ?, 0, ?)`
+            ).bind(alertId, tenantId, tableNumber, alertMsg, now),
+            env.DB.prepare(
+              'DELETE FROM idempotency_locks WHERE tenant_id = ? AND expires_at_ms < ?'
+            ).bind(tenantId, nowMs),
+          ])
+        } catch (batchErr) {
+          // Reembolso compensatorio si falla la creación de la comanda en D1
+          await env.DB.batch([
+            env.DB.prepare(
+              'UPDATE club_members SET points = points + ? WHERE id = ? AND tenant_id = ?'
+            ).bind(reward.pointsCost, memberRow.id, tenantId),
+            env.DB.prepare(
+              'DELETE FROM idempotency_locks WHERE lock_key = ? AND tenant_id = ?'
+            ).bind(burstLockKey, tenantId),
+          ])
+          throw batchErr
+        }
 
         const updatedMemberRow = await env.DB.prepare(
           'SELECT * FROM club_members WHERE id = ? AND tenant_id = ? LIMIT 1'
@@ -1569,19 +2342,39 @@ export default {
           isRewardRedemption: true,
         }
 
-        const isAdmin = await hasValidAdminHeader(request, tenant)
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
+        const memberResult = updatedMemberRow
+          ? mapClubMemberRow(updatedMemberRow)
+          : mapClubMemberRow({
+              ...memberRow,
+              points: Number(memberRow.points) - reward.pointsCost,
+              last_visit_at: now,
+            })
+
+        const isAdmin = await hasValidAdminHeader(request, env, tenant)
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+
+        if (idempotencyKey) {
+          const idemKey = `redeem_idem:${tenantId}:${memberRow.id}:${idempotencyKey}`
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO idempotency_locks
+              (lock_key, tenant_id, scope, response_json, expires_at_ms, created_at)
+             VALUES (?, ?, 'redeem_idem', ?, ?, ?)`
+          )
+            .bind(
+              idemKey,
+              tenantId,
+              JSON.stringify({ order, member: memberResult }),
+              nowMs + IDEMPOTENCY_TTL_MS,
+              now
+            )
+            .run()
+        }
+
         return jsonResponse(
           {
             ok: true,
             order,
-            member: updatedMemberRow
-              ? mapClubMemberRow(updatedMemberRow)
-              : mapClubMemberRow({
-                  ...memberRow,
-                  points: Number(memberRow.points) - reward.pointsCost,
-                  last_visit_at: now,
-                }),
+            member: memberResult,
             state,
           },
           201
@@ -1595,11 +2388,10 @@ export default {
         segments[3] === 'members' &&
         request.method === 'GET'
       ) {
-        if (!(await hasValidAdminHeader(request, tenant))) {
-          return unauthorizedAdminResponse()
-        }
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenantId)
+        await ensureTenantInitialized(env.DB, tenant)
         const membersRes = await env.DB.prepare(
           'SELECT * FROM club_members WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 200'
         )
@@ -1618,20 +2410,17 @@ export default {
         segments[5] === 'points' &&
         request.method === 'POST'
       ) {
-        if (!(await hasValidAdminHeader(request, tenant))) {
-          return unauthorizedAdminResponse()
-        }
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenantId)
+        await ensureTenantInitialized(env.DB, tenant)
         const memberId = decodeURIComponent(segments[4])
-        const body = await readJsonBody<{ pointsDelta?: number; reason?: string }>(request)
-        const rawDelta = Math.round(Number(body?.pointsDelta))
-
-        if (!Number.isFinite(rawDelta) || rawDelta === 0) {
-          return errorResponse('Indicá una cantidad válida de puntos para ajustar.')
+        const body = await readJsonBody<{ pointsDelta?: unknown; reason?: string }>(request)
+        if (typeof body?.pointsDelta !== 'number' || !Number.isInteger(body.pointsDelta) || body.pointsDelta === 0) {
+          return errorResponse('Indicá una cantidad entera válida de puntos para ajustar.')
         }
 
-        const delta = Math.max(-1000, Math.min(1000, rawDelta))
+        const delta = Math.max(-500, Math.min(500, body.pointsDelta))
 
         const existing = await env.DB.prepare(
           'SELECT * FROM club_members WHERE id = ? AND tenant_id = ? LIMIT 1'
@@ -1640,7 +2429,7 @@ export default {
           .first<ClubMemberRow>()
 
         if (!existing) {
-          return errorResponse('Socio no encontrado.', 404)
+          return errorResponse('Socio no encontrado en este comercio.', 404)
         }
 
         const now = new Date().toISOString()
@@ -1661,7 +2450,7 @@ export default {
           .bind(memberId, tenantId)
           .first<ClubMemberRow>()
 
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: true })
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
         return jsonResponse({
           ok: true,
           member: updatedRow ? mapClubMemberRow(updatedRow) : undefined,
@@ -1671,14 +2460,13 @@ export default {
 
       // POST /api/:tenantId/club (endpoint legacy compatible; add_points protegido con X-Admin-Pin)
       if (resource === 'club' && segments.length === 3 && request.method === 'POST') {
-        await ensureTenantInitialized(env.DB, tenantId)
+        await ensureTenantInitialized(env.DB, tenant)
         const body = await readJsonBody<{
           action?: 'register' | 'add_points'
-          id?: string
           name?: string
           whatsapp?: string
           memberId?: string
-          pointsDelta?: number
+          pointsDelta?: unknown
         }>(request)
 
         if (!body) {
@@ -1688,14 +2476,18 @@ export default {
         const now = new Date().toISOString()
 
         if (body.action === 'add_points' && body.memberId) {
-          if (!(await hasValidAdminHeader(request, tenant))) {
-            return unauthorizedAdminResponse()
+          const authErr = await requireAdminAuth(request, env, tenant)
+          if (authErr) return authErr
+
+          if (
+            typeof body.pointsDelta !== 'number' ||
+            !Number.isInteger(body.pointsDelta) ||
+            body.pointsDelta <= 0
+          ) {
+            return errorResponse('Indicá una cantidad positiva entera de puntos.')
           }
-          const delta = Math.max(
-            1,
-            Math.min(500, Math.round(Number(body.pointsDelta) || tenant.club.pointsPerOrder))
-          )
-          await env.DB.prepare(
+          const delta = Math.min(500, body.pointsDelta)
+          const upd = await env.DB.prepare(
             `UPDATE club_members
              SET points = points + ?, visits = visits + 1, last_visit_at = ?
              WHERE id = ? AND tenant_id = ?`
@@ -1703,7 +2495,11 @@ export default {
             .bind(delta, now, body.memberId, tenantId)
             .run()
 
-          const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: true })
+          if (!upd.meta || Number(upd.meta.changes) === 0) {
+            return errorResponse('Socio no encontrado en este comercio.', 404)
+          }
+
+          const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
           return jsonResponse({ ok: true, state })
         }
 
@@ -1725,19 +2521,17 @@ export default {
           (m) => m.whatsapp.replace(/\D/g, '') === waDigits
         )
 
-        const isAdmin = await hasValidAdminHeader(request, tenant)
+        const isAdmin = await hasValidAdminHeader(request, env, tenant)
         if (existing) {
-          const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
+          const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
           return jsonResponse({ member: mapClubMemberRow(existing), state })
         }
 
-        const memberId =
-          typeof body.id === 'string' && body.id.trim().length > 3
-            ? body.id.trim().slice(0, 40)
-            : `mem_${crypto.randomUUID().slice(0, 12)}`
+        const memberId = `mem_${tenantId.slice(0, 3)}_${crypto.randomUUID().slice(0, 10)}`
         const alertId = `alert_${crypto.randomUUID()}`
         const alertMsg = `${cleanName} se sumó a ${tenant.club.name}`
         const favoriteItem = tenant.menu[0]?.name ?? 'Flat White'
+        const welcomePoints = Math.max(0, Math.round(tenant.loyaltyConfig.welcomeBonusPoints))
 
         await env.DB.batch([
           env.DB.prepare(
@@ -1749,7 +2543,7 @@ export default {
             tenantId,
             cleanName,
             cleanWa,
-            tenant.club.pointsPerOrder,
+            welcomePoints,
             tenant.club.welcomeCouponCode,
             favoriteItem,
             now,
@@ -1767,7 +2561,7 @@ export default {
           .bind(memberId, tenantId)
           .first<ClubMemberRow>()
 
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: isAdmin })
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
         return jsonResponse(
           { member: createdRow ? mapClubMemberRow(createdRow) : undefined, state },
           201
@@ -1781,25 +2575,23 @@ export default {
         segments[3] === 'ack' &&
         request.method === 'POST'
       ) {
-        if (!(await hasValidAdminHeader(request, tenant))) {
-          return unauthorizedAdminResponse()
-        }
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
 
         await env.DB.prepare('UPDATE live_alerts SET acknowledged = 1 WHERE tenant_id = ?')
           .bind(tenantId)
           .run()
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: true })
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
         return jsonResponse({ ok: true, state })
       }
 
       // POST /api/:tenantId/reset (Protegido con X-Admin-Pin)
       if (resource === 'reset' && segments.length === 3 && request.method === 'POST') {
-        if (!(await hasValidAdminHeader(request, tenant))) {
-          return unauthorizedAdminResponse()
-        }
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
 
-        await seedTenantDemo(env.DB, tenantId)
-        const state = await loadTenantState(env.DB, tenantId, { includeClubMembers: true })
+        await seedTenantDemo(env.DB, tenant)
+        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
         return jsonResponse({ ok: true, state })
       }
 

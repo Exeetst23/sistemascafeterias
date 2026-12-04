@@ -15,7 +15,8 @@ import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/r
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { cn } from '@/lib/utils'
+import { getMaxRewardPoints } from '@/config/tenants'
+import { cn, formatARS } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
 import type { ClubMember, TenantConfig } from '@/types/domain'
 
@@ -74,9 +75,14 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
     dormantMembers[0] ??
     members[0]
 
+  const maxRewardPoints = getMaxRewardPoints(tenant)
+  const entryRewardTitle =
+    tenant.loyaltyConfig.rewards[0]?.title ?? 'un regalo de nuestra pastelería'
+
   const buildWhatsappMessage = (member: ClubMember) => {
     const firstName = member.name.split(' ')[0]
-    return `Hola ${firstName} ☕ Hace ${member.daysSinceLastVisit} días que no te vemos por ${tenant.name} (${tenant.address}).\n\nTe guardamos una Cookie artesanal de Sucré Salé de regalo para acompañar tu próximo ${member.favoriteItem}.\n\nMostrá este mensaje en caja hasta el domingo y sumás +20 pts en ${tenant.club.name}. ¡Te esperamos!`
+    const bonusPts = tenant.loyaltyConfig.welcomeBonusPoints
+    return `Hola ${firstName} ☕ Hace ${member.daysSinceLastVisit} días que no te vemos por ${tenant.name} (${tenant.address}).\n\nTe guardamos ${entryRewardTitle} de cortesía para acompañar tu próximo ${member.favoriteItem}.\n\nMostrá este mensaje en caja hasta el domingo y sumás +${bonusPts} pts extra en ${tenant.club.name}. ¡Te esperamos!`
   }
 
   const handleAddPointsManual = async (member: ClubMember, delta: number) => {
@@ -139,16 +145,17 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
           </p>
         </div>
 
-        <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
+        <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING} className="w-full md:w-auto">
           <Button
             size="lg"
+            className="w-full md:w-auto whitespace-normal text-center h-auto min-h-12 py-2.5"
             onClick={() => {
               setCampaignOpen(true)
               setCampaignSent(false)
             }}
           >
-            <MessageCircle className="size-4" />
-            Simular campaña de recuperación (+30 días sin visita)
+            <MessageCircle className="size-4 shrink-0" />
+            <span>Simular campaña de recuperación (+30 días sin visita)</span>
           </Button>
         </motion.div>
       </div>
@@ -365,9 +372,10 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
               Clientes registrados
             </CardTitle>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Acreditá puntos al instante por compras en caja · Meta de premio:{' '}
+              Acreditá puntos al instante por compras en caja (1 pt cada{' '}
+              {formatARS(tenant.loyaltyConfig.arsPerPoint)}) · Meta máxima:{' '}
               <span className="font-semibold text-foreground tabular-nums">
-                {tenant.club.pointsRequired} pts
+                {maxRewardPoints} pts
               </span>
             </p>
           </div>
@@ -400,9 +408,7 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
                   const dormant = member.daysSinceLastVisit >= 30
                   const pct = Math.min(
                     100,
-                    Math.round(
-                      (member.points / Math.max(1, tenant.club.pointsRequired)) * 100
-                    )
+                    Math.round((member.points / Math.max(1, maxRewardPoints)) * 100)
                   )
                   const emailText = member.email?.trim()
                   const whatsappText = member.whatsapp?.trim()
@@ -484,14 +490,14 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
                               {member.points} pts
                             </motion.span>
                             <span className="text-[11px] text-muted-foreground tabular-nums">
-                              / {tenant.club.pointsRequired}
+                              / {maxRewardPoints}
                             </span>
                           </div>
                           <div className="w-28 h-2 rounded-full bg-subtle overflow-hidden">
                             <motion.div
                               className={cn(
                                 'h-full w-full rounded-full origin-left',
-                                member.points >= tenant.club.pointsRequired
+                                member.points >= maxRewardPoints
                                   ? 'bg-status-free'
                                   : 'bg-primary'
                               )}
@@ -552,7 +558,7 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
                               transition={TAP_SPRING}
                               onClick={() => void handleAddPointsManual(member, delta)}
                               title={`Sumar ${delta} puntos a ${member.name} (Pago en caja)`}
-                              className="inline-flex items-center gap-0.5 h-8 px-2.5 rounded-lg border border-border bg-background hover:bg-primary-soft hover:border-primary/45 hover:text-primary text-xs font-semibold tabular-nums text-foreground transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 disabled:pointer-events-none"
+                              className="inline-flex items-center gap-0.5 min-h-11 px-3 rounded-lg border border-border bg-background hover:bg-primary-soft hover:border-primary/45 hover:text-primary text-xs font-semibold tabular-nums text-foreground transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 disabled:pointer-events-none"
                             >
                               <Plus className="size-3" />
                               {delta} pts

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowLeft, Delete, KeyRound, Loader2, Lock } from 'lucide-react'
+import { ArrowLeft, Delete, Loader2, Lock, ShieldAlert } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { TenantLogo } from '@/components/TenantLogo'
 import { cn } from '@/lib/utils'
@@ -18,12 +18,19 @@ const KEYPAD_DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'] as const
 const DOT_SPRING = { type: 'spring' as const, stiffness: 560, damping: 24 }
 const TAP_SPRING = { type: 'spring' as const, stiffness: 520, damping: 28, mass: 0.65 }
 
+function formatLockCountdown(seconds: number): string {
+  const mins = Math.floor(seconds / 60)
+  const secs = seconds % 60
+  return `${mins}:${String(secs).padStart(2, '0')}`
+}
+
 export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
   const prefersReducedMotion = useReducedMotion()
   const [pin, setPin] = useState('')
   const [isVerifying, setIsVerifying] = useState(false)
   const [isShaking, setIsShaking] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [lockoutSeconds, setLockoutSeconds] = useState(0)
   const [pressedKey, setPressedKey] = useState<string | null>(null)
 
   const pinRef = useRef('')
@@ -56,30 +63,53 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
     setIsVerifying(false)
     setIsShaking(false)
     setErrorMessage(null)
+    setLockoutSeconds(0)
   }, [tenant.id])
 
-  const triggerErrorReset = useCallback(() => {
-    setErrorMessage('PIN incorrecto. Probá de nuevo.')
-    setIsShaking(true)
+  useEffect(() => {
+    if (lockoutSeconds <= 0) return
+    const timer = window.setInterval(() => {
+      setLockoutSeconds((sec) => {
+        if (sec <= 1) {
+          setErrorMessage(null)
+          return 0
+        }
+        return sec - 1
+      })
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [lockoutSeconds])
 
-    if (resetTimerRef.current !== null) {
-      window.clearTimeout(resetTimerRef.current)
-    }
+  const isLockedOut = lockoutSeconds > 0
 
-    resetTimerRef.current = window.setTimeout(() => {
-      if (!mountedRef.current) return
-      pinRef.current = ''
-      verifyingRef.current = false
-      setPin('')
-      setIsShaking(false)
-      setIsVerifying(false)
-      resetTimerRef.current = null
-    }, 450)
-  }, [])
+  const triggerErrorReset = useCallback(
+    (message: string, retryAfterSeconds?: number) => {
+      setErrorMessage(message)
+      setIsShaking(true)
+      if (retryAfterSeconds && retryAfterSeconds > 0) {
+        setLockoutSeconds(retryAfterSeconds)
+      }
+
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current)
+      }
+
+      resetTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) return
+        pinRef.current = ''
+        verifyingRef.current = false
+        setPin('')
+        setIsShaking(false)
+        setIsVerifying(false)
+        resetTimerRef.current = null
+      }, 450)
+    },
+    []
+  )
 
   const submitPin = useCallback(
     async (candidate: string) => {
-      if (verifyingRef.current) return
+      if (verifyingRef.current || lockoutSeconds > 0) return
       verifyingRef.current = true
       setIsVerifying(true)
       setErrorMessage(null)
@@ -93,18 +123,21 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
           return
         }
 
-        triggerErrorReset()
+        triggerErrorReset(
+          result.error || 'PIN incorrecto. Probá de nuevo.',
+          result.retryAfterSeconds
+        )
       } catch {
         if (!mountedRef.current) return
-        triggerErrorReset()
+        triggerErrorReset('Sin conexión con el servidor. Verificá tu señal e intentá de nuevo.')
       }
     },
-    [tenant.id, onUnlocked, triggerErrorReset]
+    [tenant.id, onUnlocked, triggerErrorReset, lockoutSeconds]
   )
 
   const appendDigit = useCallback(
     (digit: string) => {
-      if (verifyingRef.current) return
+      if (verifyingRef.current || lockoutSeconds > 0) return
       if (pinRef.current.length >= PIN_LENGTH) return
 
       setErrorMessage(null)
@@ -116,39 +149,24 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
         void submitPin(next)
       }
     },
-    [submitPin]
+    [submitPin, lockoutSeconds]
   )
 
   const handleBackspace = useCallback(() => {
-    if (verifyingRef.current) return
+    if (verifyingRef.current || lockoutSeconds > 0) return
     if (pinRef.current.length === 0) return
     const next = pinRef.current.slice(0, -1)
     pinRef.current = next
     setPin(next)
     setErrorMessage(null)
-  }, [])
+  }, [lockoutSeconds])
 
   const handleClear = useCallback(() => {
-    if (verifyingRef.current) return
+    if (verifyingRef.current || lockoutSeconds > 0) return
     pinRef.current = ''
     setPin('')
     setErrorMessage(null)
-  }, [])
-
-  const handleDemoAutofill = useCallback(() => {
-    if (resetTimerRef.current !== null) {
-      window.clearTimeout(resetTimerRef.current)
-      resetTimerRef.current = null
-    }
-    if (verifyingRef.current && !isShaking) return
-    verifyingRef.current = false
-    setIsShaking(false)
-    setErrorMessage(null)
-    const demoPin = tenant.adminPin.slice(0, PIN_LENGTH)
-    pinRef.current = demoPin
-    setPin(demoPin)
-    void submitPin(demoPin)
-  }, [isShaking, submitPin, tenant.adminPin])
+  }, [lockoutSeconds])
 
   const flashKey = useCallback((key: string) => {
     setPressedKey(key)
@@ -193,6 +211,7 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [appendDigit, flashKey, handleBackspace, handleClear])
 
+  const inputDisabled = isVerifying || isLockedOut
   const keyBaseClass =
     'h-14 rounded-2xl border border-border bg-background/85 text-foreground transition-[background-color,border-color,color,box-shadow] duration-150 cursor-pointer select-none flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-45 disabled:pointer-events-none'
 
@@ -251,7 +270,7 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
                   key={idx}
                   className={cn(
                     'relative size-11 rounded-2xl border flex items-center justify-center transition-colors duration-150',
-                    isShaking
+                    isShaking || isLockedOut
                       ? 'border-status-bill bg-bill-soft/75'
                       : filled
                         ? 'border-primary/55 bg-primary-soft/70'
@@ -285,10 +304,26 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
             })}
           </motion.div>
 
-          {/* Slot fijo de estado / error para evitar saltos de layout */}
-          <div className="min-h-6 flex items-center justify-center text-center">
+          {/* Slot fijo de estado / bloqueo / error */}
+          <div className="min-h-8 flex items-center justify-center text-center">
             <AnimatePresence mode="wait" initial={false}>
-              {errorMessage ? (
+              {isLockedOut ? (
+                <motion.p
+                  key="pin-locked"
+                  data-testid="pin-lockout-alert"
+                  role="alert"
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.16 }}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-status-bill"
+                >
+                  <ShieldAlert className="size-4 shrink-0" />
+                  <span>
+                    Acceso bloqueado por seguridad · Reintentá en {formatLockCountdown(lockoutSeconds)}
+                  </span>
+                </motion.p>
+              ) : errorMessage ? (
                 <motion.p
                   key="pin-error"
                   data-testid="pin-error"
@@ -340,8 +375,8 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
               key={digit}
               type="button"
               data-testid={`pin-key-${digit}`}
-              disabled={isVerifying}
-              whileTap={isVerifying ? undefined : { scale: 0.94 }}
+              disabled={inputDisabled}
+              whileTap={inputDisabled ? undefined : { scale: 0.94 }}
               transition={TAP_SPRING}
               onClick={() => appendDigit(digit)}
               className={cn(
@@ -357,8 +392,8 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
           <motion.button
             type="button"
             data-testid="pin-key-clear"
-            disabled={isVerifying || pin.length === 0}
-            whileTap={isVerifying || pin.length === 0 ? undefined : { scale: 0.94 }}
+            disabled={inputDisabled || pin.length === 0}
+            whileTap={inputDisabled || pin.length === 0 ? undefined : { scale: 0.94 }}
             transition={TAP_SPRING}
             onClick={handleClear}
             className={cn(
@@ -373,8 +408,8 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
           <motion.button
             type="button"
             data-testid="pin-key-0"
-            disabled={isVerifying}
-            whileTap={isVerifying ? undefined : { scale: 0.94 }}
+            disabled={inputDisabled}
+            whileTap={inputDisabled ? undefined : { scale: 0.94 }}
             transition={TAP_SPRING}
             onClick={() => appendDigit('0')}
             className={cn(
@@ -390,8 +425,8 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
             type="button"
             data-testid="pin-key-backspace"
             aria-label="Borrar último dígito (⌫)"
-            disabled={isVerifying || pin.length === 0}
-            whileTap={isVerifying || pin.length === 0 ? undefined : { scale: 0.94 }}
+            disabled={inputDisabled || pin.length === 0}
+            whileTap={inputDisabled || pin.length === 0 ? undefined : { scale: 0.94 }}
             transition={TAP_SPRING}
             onClick={handleBackspace}
             className={cn(
@@ -404,30 +439,15 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
           </motion.button>
         </div>
 
-        {/* Ayuda discreta de demo y retorno a la carta */}
-        <div className="border-t border-border/80 pt-4 space-y-3 text-center">
-          <motion.button
-            type="button"
-            data-testid="demo-autofill-pin"
-            disabled={isVerifying && !isShaking}
-            whileTap={{ scale: 0.97 }}
-            transition={TAP_SPRING}
-            onClick={handleDemoAutofill}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-secondary/35 bg-secondary-soft/55 hover:bg-secondary-soft px-3.5 py-2.5 text-xs font-semibold text-foreground transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50"
+        {/* Retorno a la carta */}
+        <div className="border-t border-border/80 pt-4 text-center">
+          <Link
+            to={`/${tenant.id}?mesa=4`}
+            className="inline-flex min-h-11 items-center justify-center gap-1.5 px-3 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
           >
-            <KeyRound className="size-3.5 text-primary" />
-            <span>Demo: autocompletar PIN</span>
-          </motion.button>
-
-          <div>
-            <Link
-              to={`/${tenant.id}?mesa=4`}
-              className="inline-flex items-center justify-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
-            >
-              <ArrowLeft className="size-3.5" />
-              Volver a la carta digital
-            </Link>
-          </div>
+            <ArrowLeft className="size-3.5" />
+            Volver a la carta digital
+          </Link>
         </div>
       </motion.main>
     </div>

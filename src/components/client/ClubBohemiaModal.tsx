@@ -20,6 +20,8 @@ import {
 import { TenantLogo } from '@/components/TenantLogo'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { getMaxRewardPoints } from '@/config/tenants'
+import { formatARS } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
 import type { ClubMember, ClubReward, ClubSession, TenantConfig } from '@/types/domain'
 
@@ -97,6 +99,7 @@ export function ClubBohemiaModal({
 
   const otpInputRef = useRef<HTMLInputElement>(null)
   const prevMemberRef = useRef<ClubMember | null>(member)
+  const redeemingLockRef = useRef(false)
 
   // Cerrar con Escape
   useEffect(() => {
@@ -253,15 +256,26 @@ export function ClubBohemiaModal({
   }
 
   const handleRedeemReward = async (reward: ClubReward) => {
-    if (!member || redeemingRewardId) return
+    if (!member || redeemingLockRef.current || redeemingRewardId) return
     if (member.points < reward.pointsCost) return
 
+    redeemingLockRef.current = true
     setRedeemError('')
     setRedeemSuccess(null)
     setRedeemingRewardId(reward.id)
 
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? `rdm_${crypto.randomUUID().slice(0, 14)}`
+        : `rdm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+
     try {
-      const res = await realtimeStore.redeemClubReward(tenant.id, reward.id, tableNumber)
+      const res = await realtimeStore.redeemClubReward(
+        tenant.id,
+        reward.id,
+        tableNumber,
+        idempotencyKey
+      )
       if (!res.ok || !res.member) {
         setRedeemError(res.error || 'No se pudo completar el canje. Intentá de nuevo.')
         return
@@ -275,18 +289,27 @@ export function ClubBohemiaModal({
       })
       onRewardRedeemed?.(reward.title)
     } catch {
-      setRedeemError('Error de conexión al procesar el canje.')
+      setRedeemError('Error de conexión al procesar el canje. Tus puntos siguen intactos.')
     } finally {
+      redeemingLockRef.current = false
       setRedeemingRewardId(null)
     }
   }
 
-  const required = tenant.club.pointsRequired
+  const loyalty = tenant.loyaltyConfig
+  const rewards = loyalty.rewards
+  const required = getMaxRewardPoints(tenant)
   const currentPts = member?.points ?? 0
-  const progressPct = Math.min(100, Math.round((currentPts / required) * 100))
-  const remainingPts = Math.max(0, required - currentPts)
+  const nextReward = rewards.find((r) => r.pointsCost > currentPts) ?? null
+  const activeGoal = nextReward ? nextReward.pointsCost : required
+  const progressPct = Math.min(100, Math.round((currentPts / Math.max(1, activeGoal)) * 100))
+  const remainingPts = Math.max(0, activeGoal - currentPts)
   const totalStamps = 5
-  const filledStamps = Math.min(totalStamps, Math.floor((currentPts / required) * totalStamps))
+  const filledStamps = Math.min(
+    totalStamps,
+    Math.floor((currentPts / Math.max(1, activeGoal)) * totalStamps)
+  )
+  const arsPerPointLabel = formatARS(loyalty.arsPerPoint)
   const couponCode = member?.coupon || tenant.club.welcomeCouponCode
   const viewKey = member ? 'vip' : step
 
@@ -335,7 +358,7 @@ export function ClubBohemiaModal({
                 </h2>
                 <p className="text-xs text-muted-foreground truncate">
                   {member
-                    ? 'Sumás 1 pt cada $1.000 y canjeás directo a tu mesa'
+                    ? `Sumás 1 pt cada ${arsPerPointLabel} y canjeás directo a tu mesa`
                     : 'Verificá tu email para sumar puntos y canjear premios'}
                 </p>
               </div>
@@ -345,7 +368,7 @@ export function ClubBohemiaModal({
                 transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                 onClick={onClose}
                 aria-label="Cerrar club"
-                className="size-9 shrink-0 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
+                className="size-11 shrink-0 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
               >
                 <X className="size-4" />
               </motion.button>
@@ -371,9 +394,10 @@ export function ClubBohemiaModal({
                         Regalo inmediato y puntos automáticos
                       </p>
                       <p className="text-xs text-foreground leading-relaxed">
-                        Activás tus primeros <strong>{tenant.club.pointsPerOrder} puntos</strong>,
-                        un cupón de <strong>{tenant.club.welcomeCouponBenefit}</strong> y sumás{' '}
-                        <strong>1 punto cada $1.000</strong> en cada pedido.
+                        Activás tus primeros{' '}
+                        <strong>{loyalty.welcomeBonusPoints} puntos de bienvenida</strong>, un cupón
+                        de <strong>{tenant.club.welcomeCouponBenefit}</strong> y sumás{' '}
+                        <strong>1 punto cada {arsPerPointLabel}</strong> en cada pedido.
                       </p>
                     </div>
 
@@ -510,7 +534,7 @@ export function ClubBohemiaModal({
                             setError('')
                             otpInputRef.current?.focus()
                           }}
-                          className="h-8 bg-card/90 border-accent/50 text-xs shrink-0"
+                          className="min-h-11 bg-card/90 border-accent/50 text-xs shrink-0"
                         >
                           Completar código
                         </Button>
@@ -597,7 +621,7 @@ export function ClubBohemiaModal({
                           setInfoMessage('')
                         }}
                         disabled={verifying || resending}
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer disabled:opacity-50"
+                        className="inline-flex min-h-11 items-center gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer disabled:opacity-50"
                       >
                         <ArrowLeft className="size-3.5" />
                         Cambiar email
@@ -607,7 +631,7 @@ export function ClubBohemiaModal({
                         type="button"
                         onClick={handleResendOtp}
                         disabled={verifying || resending}
-                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-primary hover:opacity-80 transition-opacity cursor-pointer disabled:opacity-50"
+                        className="inline-flex min-h-11 items-center gap-1.5 px-2 text-xs font-semibold text-primary hover:opacity-80 transition-opacity cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw className={`size-3.5 ${resending ? 'animate-spin' : ''}`} />
                         {resending ? 'Reenviando...' : 'Reenviar código'}
@@ -734,10 +758,14 @@ export function ClubBohemiaModal({
                         </div>
 
                         <div className="space-y-2.5 pt-1 border-t border-white/15">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="opacity-85">Progreso hacia premio máximo</span>
-                            <span className="font-semibold tabular-nums">
-                              {currentPts} / {required} pts
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="opacity-85 truncate">
+                              {nextReward
+                                ? `Próximo premio (${nextReward.pointsCost} pts)`
+                                : 'Nivel máximo desbloqueado'}
+                            </span>
+                            <span className="font-semibold tabular-nums shrink-0">
+                              {currentPts} / {activeGoal} pts
                             </span>
                           </div>
 
@@ -783,7 +811,7 @@ export function ClubBohemiaModal({
                           <p className="text-xs opacity-90">
                             {remainingPts === 0
                               ? `¡Alcanzaste los ${required} pts! Podés canjear cualquier premio abajo.`
-                              : `Te faltan ${remainingPts} pts para completar los ${required} pts.`}
+                              : `Te faltan ${remainingPts} pts para desbloquear ${nextReward ? nextReward.title : `los ${required} pts`}.`}
                           </p>
                         </div>
                       </div>
@@ -812,7 +840,7 @@ export function ClubBohemiaModal({
                         variant="outline"
                         size="sm"
                         onClick={handleCopyCoupon}
-                        className="shrink-0"
+                        className="min-h-11 shrink-0"
                       >
                         {copied ? (
                           <>
@@ -829,7 +857,7 @@ export function ClubBohemiaModal({
                     </motion.div>
 
                     {/* Premios canjeables */}
-                    {tenant.club.rewards.length > 0 && (
+                    {rewards.length > 0 && (
                       <motion.section
                         initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
@@ -883,7 +911,7 @@ export function ClubBohemiaModal({
                         </AnimatePresence>
 
                         <div className="space-y-2.5">
-                          {tenant.club.rewards.map((reward) => {
+                          {rewards.map((reward) => {
                             const canRedeem = currentPts >= reward.pointsCost
                             const missingPts = Math.max(0, reward.pointsCost - currentPts)
                             const isRedeeming = redeemingRewardId === reward.id
@@ -927,10 +955,11 @@ export function ClubBohemiaModal({
                                   <Button
                                     type="button"
                                     size="sm"
+                                    data-testid={`redeem-reward-${reward.id}`}
                                     variant={canRedeem ? 'default' : 'subtle'}
                                     disabled={!canRedeem || redeemingRewardId !== null}
                                     onClick={() => handleRedeemReward(reward)}
-                                    className="h-8 px-3 text-xs shrink-0"
+                                    className="min-h-11 px-3.5 text-xs shrink-0"
                                   >
                                     {isRedeeming ? (
                                       <>
@@ -961,7 +990,7 @@ export function ClubBohemiaModal({
                         variant="ghost"
                         size="sm"
                         onClick={onLogout}
-                        className="text-xs font-medium text-muted-foreground hover:text-destructive hover:bg-bill-soft/60"
+                        className="min-h-11 text-xs font-medium text-muted-foreground hover:text-destructive hover:bg-bill-soft/60"
                       >
                         <LogOut className="size-3.5" />
                         Cerrar sesión

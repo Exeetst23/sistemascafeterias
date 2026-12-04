@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react'
-import { Banknote, Check, CheckCircle2, CreditCard, QrCode, Receipt, X } from 'lucide-react'
+import { AlertCircle, Banknote, Check, CheckCircle2, CreditCard, Loader2, QrCode, Receipt, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn, formatARS } from '@/lib/utils'
 import type { PaymentMethod } from '@/types/domain'
@@ -11,6 +11,8 @@ interface BillDrawerProps {
   accumulatedTotal: number
   alreadyRequested: boolean
   activePaymentMethod?: PaymentMethod
+  isSubmitting?: boolean
+  submitError?: string | null
   onClose: () => void
   onRequestBill: (method: PaymentMethod) => void
 }
@@ -47,6 +49,8 @@ export function BillDrawer({
   accumulatedTotal,
   alreadyRequested,
   activePaymentMethod,
+  isSubmitting = false,
+  submitError = null,
   onClose,
   onRequestBill,
 }: BillDrawerProps) {
@@ -117,7 +121,7 @@ export function BillDrawer({
                 transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                 onClick={onClose}
                 aria-label="Cerrar cuenta"
-                className="size-9 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
+                className="size-11 shrink-0 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors"
               >
                 <X className="size-4" />
               </motion.button>
@@ -231,16 +235,34 @@ export function BillDrawer({
                     </LayoutGroup>
                   </div>
 
+                  {submitError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-destructive/35 bg-bill-soft px-3.5 py-2.5 flex items-start gap-2 text-xs font-medium text-destructive"
+                    >
+                      <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                      <span>{submitError}</span>
+                    </div>
+                  )}
+
                   <motion.div
-                    whileTap={{ scale: 0.96 }}
+                    whileTap={isSubmitting ? undefined : { scale: 0.96 }}
                     transition={{ type: 'spring', stiffness: 450, damping: 30 }}
                   >
                     <Button
                       size="lg"
+                      disabled={isSubmitting}
                       className="w-full"
                       onClick={() => onRequestBill(selected)}
                     >
-                      Avisar a caja y pedir la cuenta
+                      {isSubmitting ? (
+                        <>
+                          <Loader2 className="size-4 animate-spin" />
+                          Avisando a caja...
+                        </>
+                      ) : (
+                        'Avisar a caja y pedir la cuenta'
+                      )}
                     </Button>
                   </motion.div>
                 </>

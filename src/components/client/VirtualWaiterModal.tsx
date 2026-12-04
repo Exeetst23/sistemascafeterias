@@ -162,7 +162,7 @@ export function VirtualWaiterModal({
                 transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                 onClick={onClose}
                 aria-label="Cerrar asistente"
-                className="size-9 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors shrink-0"
+                className="size-11 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer hover:bg-border/70 transition-colors shrink-0"
               >
                 <X className="size-4" />
               </motion.button>
@@ -178,7 +178,7 @@ export function VirtualWaiterModal({
                     transition={{ type: 'spring', stiffness: 460, damping: 30 }}
                     disabled={loading}
                     onClick={() => sendQuery(prompt)}
-                    className="rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:border-primary hover:bg-primary-soft transition-colors cursor-pointer disabled:opacity-60"
+                    className="min-h-10 rounded-full border border-border bg-card px-3.5 py-2 text-xs font-medium text-foreground hover:border-primary hover:bg-primary-soft transition-colors cursor-pointer disabled:opacity-60"
                   >
                     {prompt}
                   </motion.button>

@@ -21,10 +21,10 @@ const buttonVariants = cva(
           'bg-destructive text-destructive-foreground shadow-xs hover:opacity-92 hover:shadow-sm',
       },
       size: {
-        sm: 'h-9 px-3 text-xs rounded-md',
+        sm: 'h-10 px-3.5 text-xs rounded-md',
         default: 'h-11 px-4 py-2',
         lg: 'h-12 px-6 text-base rounded-xl',
-        icon: 'size-10 rounded-lg',
+        icon: 'size-11 rounded-lg',
       },
     },
     defaultVariants: {

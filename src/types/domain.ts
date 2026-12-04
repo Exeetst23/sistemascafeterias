@@ -54,14 +54,18 @@ export interface ClubReward {
   description: string
 }
 
+export interface LoyaltyConfig {
+  arsPerPoint: number
+  welcomeBonusPoints: number
+  rewards: ClubReward[]
+}
+
 export interface ClubConfig {
   name: string
   rewardTitle: string
   pointsRequired: number
-  pointsPerOrder: number
   welcomeCouponCode: string
   welcomeCouponBenefit: string
-  rewards: ClubReward[]
 }
 
 export interface TenantConfig {
@@ -80,10 +84,10 @@ export interface TenantConfig {
   logoUrl: string
   heroImageUrl: string
   tableCount: number
-  adminPin: string
   theme: TenantThemeTokens
   categories: { id: MenuCategoryId; label: string }[]
   menu: MenuItem[]
+  loyaltyConfig: LoyaltyConfig
   club: ClubConfig
 }
 
@@ -165,6 +169,7 @@ export interface SendOtpResult {
   demoCode?: string
   expiresInMinutes?: number
   fallbackReason?: string
+  retryAfterSeconds?: number
   error?: string
 }
 
@@ -173,6 +178,7 @@ export interface VerifyOtpResult {
   sessionToken?: string
   member?: ClubMember
   state?: TenantRuntimeState
+  attemptsRemaining?: number
   error?: string
 }
 
@@ -181,13 +187,24 @@ export interface RedeemRewardResult {
   order?: Order
   member?: ClubMember
   state?: TenantRuntimeState
+  duplicate?: boolean
   error?: string
 }
 
 export interface OrderSubmitResult {
-  order: Order
+  ok: boolean
+  order?: Order
   pointsEarned?: number
   member?: ClubMember
+  duplicate?: boolean
+  error?: string
+}
+
+export interface VerifyAdminPinResult {
+  ok: boolean
+  error?: string
+  retryAfterSeconds?: number
+  attemptsRemaining?: number
 }
 
 export interface LiveAlert {

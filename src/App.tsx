@@ -1,8 +1,20 @@
+import { lazy, Suspense } from 'react'
 import { MotionConfig } from 'motion/react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { DEFAULT_TENANT_ID } from '@/config/tenants'
-import { AdminDashboardPage } from '@/pages/AdminDashboardPage'
 import { ClientMenuPage } from '@/pages/ClientMenuPage'
+
+const AdminDashboardPage = lazy(() =>
+  import('@/pages/AdminDashboardPage').then((m) => ({ default: m.AdminDashboardPage }))
+)
+
+function AdminRouteFallback() {
+  return (
+    <div className="min-h-dvh bg-background text-muted-foreground flex items-center justify-center text-sm font-medium">
+      Cargando panel de caja y salón…
+    </div>
+  )
+}
 
 export function App() {
   return (
@@ -13,7 +25,14 @@ export function App() {
             path="/"
             element={<Navigate to={`/${DEFAULT_TENANT_ID}?mesa=4`} replace />}
           />
-          <Route path="/:tenantId/admin" element={<AdminDashboardPage />} />
+          <Route
+            path="/:tenantId/admin"
+            element={
+              <Suspense fallback={<AdminRouteFallback />}>
+                <AdminDashboardPage />
+              </Suspense>
+            }
+          />
           <Route path="/:tenantId" element={<ClientMenuPage />} />
           <Route
             path="*"

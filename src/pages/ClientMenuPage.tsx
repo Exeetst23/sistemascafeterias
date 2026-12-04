@@ -74,8 +74,9 @@ function launchOrderPointsConfetti() {
 export function ClientMenuPage() {
   const { tenantId } = useParams()
   const [searchParams, setSearchParams] = useSearchParams()
+  const [pollIntervalMs, setPollIntervalMs] = useState(20000)
   const { tenant, state } = useTenantRealtime(tenantId, {
-    pollIntervalMs: 5000,
+    pollIntervalMs,
   })
   const prefersReducedMotion = useReducedMotion()
 
@@ -100,10 +101,16 @@ export function ClientMenuPage() {
   const [clubOpen, setClubOpen] = useState(false)
 
   const [waiterCooldown, setWaiterCooldown] = useState(0)
+  const [callingWaiter, setCallingWaiter] = useState(false)
+  const [requestingBill, setRequestingBill] = useState(false)
+  const [billError, setBillError] = useState<string | null>(null)
+  const [isSubmittingOrder, setIsSubmittingOrder] = useState(false)
+  const [cartError, setCartError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
   const [cartBarScope, animateCartBar] = useAnimate()
   const isSubmittingOrderRef = useRef(false)
+  const orderIdempotencyKeyRef = useRef<string | null>(null)
   const clubSessionVersionRef = useRef(0)
 
   const [clubSession, setClubSession] = useState<ClubSession | null>(() =>
@@ -203,6 +210,17 @@ export function ClientMenuPage() {
     [state.orders, tableNumber]
   )
 
+  // Polling adaptativo: 8s si la mesa tiene pedidos/alertas activos; 20s navegando la carta
+  const hasActiveTableActivity =
+    tableOrders.some((o) => o.status !== 'delivered') ||
+    tableState?.status === 'calling_waiter' ||
+    tableState?.status === 'requesting_bill' ||
+    waiterCooldown > 0
+
+  useEffect(() => {
+    setPollIntervalMs(hasActiveTableActivity ? 8000 : 20000)
+  }, [hasActiveTableActivity])
+
   const filteredMenu = useMemo(() => {
     return tenant.menu.filter((item) => {
       const catOk = activeCategory === 'all' || item.category === activeCategory
@@ -248,6 +266,8 @@ export function ClientMenuPage() {
   }, [cartCount, animateCartBar, cartBarScope, prefersReducedMotion])
 
   const handleAddToCart = (incoming: CartItem) => {
+    orderIdempotencyKeyRef.current = null
+    setCartError(null)
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.cartKey === incoming.cartKey)
       if (idx >= 0) {
@@ -279,6 +299,8 @@ export function ClientMenuPage() {
   }
 
   const handleUpdateQty = (cartKey: string, delta: number) => {
+    orderIdempotencyKeyRef.current = null
+    setCartError(null)
     setCart((prev) =>
       prev
         .map((item) =>
@@ -289,23 +311,49 @@ export function ClientMenuPage() {
   }
 
   const handleRemoveItem = (cartKey: string) => {
+    orderIdempotencyKeyRef.current = null
+    setCartError(null)
     setCart((prev) => prev.filter((item) => item.cartKey !== cartKey))
   }
 
   const handleSubmitOrder = async (customerName?: string) => {
     if (cart.length === 0 || isSubmittingOrderRef.current) return
     isSubmittingOrderRef.current = true
+    setIsSubmittingOrder(true)
+    setCartError(null)
+
+    if (!orderIdempotencyKeyRef.current) {
+      orderIdempotencyKeyRef.current =
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? `ord_${crypto.randomUUID().slice(0, 14)}`
+          : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    }
+
     const itemsToSubmit = cart
-    setCart([])
-    setCartOpen(false)
+    const idempotencyKey = orderIdempotencyKeyRef.current
 
     try {
       const result = await realtimeStore.submitOrder(
         tenant.id,
         tableNumber,
         itemsToSubmit,
-        customerName || currentMember?.name
+        customerName || currentMember?.name,
+        idempotencyKey
       )
+
+      if (!result.ok) {
+        // Nunca perder el carrito ante error de red o rechazo temporal
+        setCartError(
+          result.error ||
+            'No pudimos confirmar el pedido con la barra. Tu carrito sigue guardado: tocá para reintentar.'
+        )
+        return
+      }
+
+      // Éxito confirmado por el servidor: recién ahí limpiar carrito y cerrar drawer
+      orderIdempotencyKeyRef.current = null
+      setCart([])
+      setCartOpen(false)
 
       if (result.member) {
         clubSessionVersionRef.current += 1
@@ -329,20 +377,43 @@ export function ClientMenuPage() {
       }
     } finally {
       isSubmittingOrderRef.current = false
+      setIsSubmittingOrder(false)
     }
   }
 
-  const handleCallWaiter = () => {
-    if (waiterCooldown > 0) return
-    realtimeStore.callWaiter(tenant.id, tableNumber)
-    setWaiterCooldown(WAITER_COOLDOWN_SECONDS)
-    setToast(`Mozo en camino a la Mesa ${tableNumber}`)
+  const handleCallWaiter = async () => {
+    if (waiterCooldown > 0 || callingWaiter) return
+    setCallingWaiter(true)
+    try {
+      const res = await realtimeStore.callWaiter(tenant.id, tableNumber)
+      if (!res.ok) {
+        setToast(res.error || 'Sin señal para avisar al mozo. Intentá nuevamente.')
+        return
+      }
+      setWaiterCooldown(WAITER_COOLDOWN_SECONDS)
+      setToast(`Mozo en camino a la Mesa ${tableNumber}`)
+    } finally {
+      setCallingWaiter(false)
+    }
   }
 
-  const handleRequestBill = (method: PaymentMethod) => {
-    realtimeStore.requestBill(tenant.id, tableNumber, method)
-    setBillOpen(false)
-    setToast(`Cuenta solicitada · Mesa ${tableNumber}`)
+  const handleRequestBill = async (method: PaymentMethod) => {
+    if (requestingBill) return
+    setRequestingBill(true)
+    setBillError(null)
+    try {
+      const res = await realtimeStore.requestBill(tenant.id, tableNumber, method)
+      if (!res.ok) {
+        setBillError(
+          res.error || 'Sin señal para pedir la cuenta. Intentá de nuevo en unos segundos.'
+        )
+        return
+      }
+      setBillOpen(false)
+      setToast(`Cuenta solicitada · Mesa ${tableNumber}`)
+    } finally {
+      setRequestingBill(false)
+    }
   }
 
   const handleClubAuthenticated = (session: ClubSession) => {
@@ -432,7 +503,7 @@ export function ClientMenuPage() {
                 onClick={() => setTableMenuOpen((v) => !v)}
                 aria-expanded={tableMenuOpen}
                 aria-label="Cambiar número de mesa"
-                className="inline-flex items-center gap-1.5 rounded-full bg-primary text-primary-foreground px-3 py-1.5 text-xs font-semibold cursor-pointer hover:opacity-92 transition-opacity shadow-xs"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary text-primary-foreground px-3.5 py-2 text-xs font-semibold cursor-pointer hover:opacity-92 transition-opacity shadow-xs"
               >
                 <span className="relative flex size-2 shrink-0" aria-hidden="true">
                   <span className="absolute inline-flex size-full animate-ping rounded-full bg-accent opacity-80" />
@@ -510,7 +581,7 @@ export function ClientMenuPage() {
 
             <Link
               to={`/${tenant.id}/admin`}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-muted-foreground hover:text-primary hover:bg-primary-soft transition-colors shrink-0"
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold text-muted-foreground hover:text-primary hover:bg-primary-soft transition-colors shrink-0"
               title="Abrir panel de caja y salón"
             >
               <LayoutDashboard className="size-3.5" />
@@ -551,12 +622,12 @@ export function ClientMenuPage() {
           <div className="grid grid-cols-2 gap-2.5">
             <motion.button
               type="button"
-              onClick={handleCallWaiter}
-              disabled={waiterCooldown > 0}
-              whileTap={waiterCooldown > 0 ? undefined : { scale: 0.96 }}
+              onClick={() => void handleCallWaiter()}
+              disabled={waiterCooldown > 0 || callingWaiter}
+              whileTap={waiterCooldown > 0 || callingWaiter ? undefined : { scale: 0.96 }}
               transition={TACTILE_SPRING}
               className={cn(
-                'relative overflow-hidden flex items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs sm:text-sm font-semibold transition-colors cursor-pointer',
+                'relative overflow-hidden flex min-h-12 items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs sm:text-sm font-semibold transition-colors cursor-pointer',
                 waiterCooldown > 0
                   ? 'border-status-waiter/55 bg-waiter-soft text-foreground cursor-default'
                   : 'border-border bg-card text-foreground hover:border-primary/40 hover:bg-subtle/60'
@@ -597,10 +668,13 @@ export function ClientMenuPage() {
 
             <motion.button
               type="button"
-              onClick={() => setBillOpen(true)}
+              onClick={() => {
+                setBillError(null)
+                setBillOpen(true)
+              }}
               whileTap={{ scale: 0.96 }}
               transition={TACTILE_SPRING}
-              className="flex items-center justify-center gap-2 rounded-xl border border-border bg-card px-3 py-3 text-xs sm:text-sm font-semibold text-foreground hover:border-primary/40 hover:bg-subtle/60 transition-colors cursor-pointer"
+              className="flex min-h-12 items-center justify-center gap-2 rounded-xl border border-border bg-card px-3 py-3 text-xs sm:text-sm font-semibold text-foreground hover:border-primary/40 hover:bg-subtle/60 transition-colors cursor-pointer"
             >
               <Receipt className="size-4 shrink-0 text-primary" />
               <span className="truncate">
@@ -669,7 +743,7 @@ export function ClientMenuPage() {
                 onClick={() => setActiveCategory('all')}
                 aria-pressed={activeCategory === 'all'}
                 className={cn(
-                  'relative shrink-0 rounded-full bg-subtle px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
+                  'relative shrink-0 min-h-11 rounded-full bg-subtle px-4 py-2 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
                   activeCategory === 'all'
                     ? 'text-primary-foreground'
                     : 'text-foreground hover:bg-border/70'
@@ -696,7 +770,7 @@ export function ClientMenuPage() {
                     onClick={() => setActiveCategory(cat.id)}
                     aria-pressed={isActive}
                     className={cn(
-                      'relative shrink-0 rounded-full bg-subtle px-3.5 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
+                      'relative shrink-0 min-h-11 rounded-full bg-subtle px-4 py-2 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
                       isActive
                         ? 'text-primary-foreground'
                         : 'text-foreground hover:bg-border/70'
@@ -721,7 +795,7 @@ export function ClientMenuPage() {
                 onClick={() => setOnlySinTacc((v) => !v)}
                 aria-pressed={onlySinTacc}
                 className={cn(
-                  'shrink-0 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
+                  'shrink-0 min-h-11 rounded-full border px-4 py-2 text-xs font-semibold transition-colors duration-150 cursor-pointer select-none',
                   onlySinTacc
                     ? 'border-accent bg-accent text-accent-foreground shadow-xs'
                     : 'border-border bg-card text-muted-foreground hover:text-foreground'
@@ -833,7 +907,7 @@ export function ClientMenuPage() {
                               transition={TACTILE_SPRING}
                               onClick={(e) => handleQuickAdd(item, e)}
                               aria-label={`Agregar ${item.name}`}
-                              className="inline-flex items-center gap-1 rounded-full bg-subtle px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-primary hover:text-primary-foreground transition-colors cursor-pointer"
+                              className="inline-flex min-h-11 items-center gap-1 rounded-full bg-subtle px-4 py-2 text-xs font-semibold text-foreground hover:bg-primary hover:text-primary-foreground transition-colors cursor-pointer"
                             >
                               <Plus className="size-3.5" />
                               Agregar
@@ -866,8 +940,8 @@ export function ClientMenuPage() {
                 </h2>
                 <p className="text-xs text-muted-foreground leading-relaxed">
                   {currentMember
-                    ? `Tenés ${currentMember.points} puntos acumulados. Sumás 1 pt cada $1.000 y podés canjear premios directo desde tu tarjeta.`
-                    : `Verificá tu email en 2 pasos, sumá puntos en cada pedido y recibí ${tenant.club.welcomeCouponBenefit}.`}
+                    ? `Tenés ${currentMember.points} puntos acumulados. Sumás 1 pt cada ${formatARS(tenant.loyaltyConfig.arsPerPoint)} y podés canjear premios directo desde tu tarjeta.`
+                    : `Verificá tu email en 2 pasos, arrancá con ${tenant.loyaltyConfig.welcomeBonusPoints} pts de bienvenida y recibí ${tenant.club.welcomeCouponBenefit}.`}
                 </p>
               </div>
               <div className="size-11 rounded-full bg-accent-soft text-foreground flex items-center justify-center shrink-0">
@@ -977,7 +1051,14 @@ export function ClientMenuPage() {
         items={cart}
         tableOrders={tableOrders}
         defaultCustomerName={currentMember?.name ?? ''}
-        onClose={() => setCartOpen(false)}
+        isSubmitting={isSubmittingOrder}
+        submitError={cartError}
+        onClose={() => {
+          if (!isSubmittingOrder) {
+            setCartError(null)
+            setCartOpen(false)
+          }
+        }}
         onUpdateQty={handleUpdateQty}
         onRemoveItem={handleRemoveItem}
         onSubmitOrder={handleSubmitOrder}
@@ -989,7 +1070,14 @@ export function ClientMenuPage() {
         accumulatedTotal={tableState?.currentTotal ?? 0}
         alreadyRequested={tableState?.status === 'requesting_bill'}
         activePaymentMethod={tableState?.paymentMethod}
-        onClose={() => setBillOpen(false)}
+        isSubmitting={requestingBill}
+        submitError={billError}
+        onClose={() => {
+          if (!requestingBill) {
+            setBillError(null)
+            setBillOpen(false)
+          }
+        }}
         onRequestBill={handleRequestBill}
       />
 

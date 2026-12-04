@@ -8,7 +8,10 @@ export interface UseTenantRealtimeOptions {
   onIncomingAlert?: (alert: LiveAlert) => void
   pollIntervalMs?: number
   adminPin?: string | null
+  enabled?: boolean
 }
+
+const MIN_FOCUS_PULL_COOLDOWN_MS = 1800
 
 export function useTenantRealtime(
   tenantId: string | undefined,
@@ -27,9 +30,13 @@ export function useTenantRealtime(
   )
   const alertCbRef = useRef(options?.onIncomingAlert)
   alertCbRef.current = options?.onIncomingAlert
-  const pollIntervalMs = options?.pollIntervalMs ?? 5000
+  const pollIntervalMs = options?.pollIntervalMs ?? 8000
   const hasAdminPinOption = options !== undefined && 'adminPin' in options
   const adminPin = options?.adminPin
+  const enabled = options?.enabled !== false
+
+  const inFlightRef = useRef(false)
+  const lastPullAtRef = useRef(0)
 
   useLayoutEffect(() => {
     applyTenantTheme(tenant)
@@ -51,35 +58,49 @@ export function useTenantRealtime(
       }
     )
 
-    let active = true
-    const pull = async () => {
-      if (!active) return
-      const res = await realtimeStore.syncFromCloud(
-        tenant.id,
-        hasAdminPinOption ? { adminPin: adminPin ?? null } : undefined
-      )
-      if (!active) return
-      setSyncMode(res.connected ? 'cloud' : 'local')
+    if (!enabled) {
+      return () => {
+        unsubscribe()
+      }
     }
 
-    // Sincronización inmediata al montar o cuando se desbloquea el PIN de Admin
-    void pull()
+    let active = true
+    const pull = async (force = false) => {
+      if (!active || inFlightRef.current) return
+      const now = Date.now()
+      if (!force && now - lastPullAtRef.current < MIN_FOCUS_PULL_COOLDOWN_MS) return
 
-    // Polling periódico (2.5s en Admin, 5s en Cliente)
+      inFlightRef.current = true
+      lastPullAtRef.current = now
+      try {
+        const res = await realtimeStore.syncFromCloud(
+          tenant.id,
+          hasAdminPinOption ? { adminPin: adminPin ?? null } : undefined
+        )
+        if (!active) return
+        setSyncMode(res.connected ? 'cloud' : 'local')
+      } finally {
+        inFlightRef.current = false
+      }
+    }
+
+    // Sincronización inmediata al montar o al desbloquear el PIN de Admin
+    void pull(true)
+
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void pull()
+        void pull(false)
       }
     }, pollIntervalMs)
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void pull()
+        void pull(false)
       }
     }
 
     const handleFocus = () => {
-      void pull()
+      void pull(false)
     }
 
     document.addEventListener('visibilitychange', handleVisibility)
@@ -92,7 +113,7 @@ export function useTenantRealtime(
       window.removeEventListener('focus', handleFocus)
       unsubscribe()
     }
-  }, [tenant.id, pollIntervalMs, hasAdminPinOption, adminPin])
+  }, [tenant.id, pollIntervalMs, hasAdminPinOption, adminPin, enabled])
 
   return { tenant, state, syncMode }
 }

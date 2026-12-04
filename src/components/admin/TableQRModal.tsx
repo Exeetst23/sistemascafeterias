@@ -79,7 +79,7 @@ export function TableQRModal({ tenant, tableNumber, onClose }: TableQRModalProps
                 whileHover={{ scale: 1.06 }}
                 whileTap={{ scale: 0.94 }}
                 transition={TAP_SPRING}
-                className="size-9 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer"
+                className="size-11 shrink-0 rounded-full bg-subtle text-foreground flex items-center justify-center cursor-pointer"
               >
                 <X className="size-4" />
               </motion.button>
@@ -125,7 +125,7 @@ export function TableQRModal({ tenant, tableNumber, onClose }: TableQRModalProps
                   onClick={handleCopy}
                   whileTap={{ scale: 0.94 }}
                   transition={TAP_SPRING}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-primary shrink-0 cursor-pointer hover:underline"
+                  className="inline-flex min-h-11 items-center gap-1 px-2 text-xs font-semibold text-primary shrink-0 cursor-pointer hover:underline"
                 >
                   {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
                   {copied ? 'Copiado' : 'Copiar'}

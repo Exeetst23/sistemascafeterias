@@ -62,7 +62,6 @@ export const TENANTS: Record<string, TenantConfig> = {
     heroImageUrl:
       'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1200&q=80',
     tableCount: 10,
-    adminPin: '2026',
     // Paleta extraída de la identidad real de @bohemia_cafe_:
     // sillones verde botella, monograma "B" kraft tostado, sillas mostaza y paredes claras.
     theme: {
@@ -86,33 +85,36 @@ export const TENANTS: Record<string, TenantConfig> = {
       { id: 'dulce', label: 'Dulce & Pastelería' },
       { id: 'salado', label: 'Salado & Brunch' },
     ],
-    club: {
-      name: 'Club Bohemia',
-      rewardTitle: 'Flat White o Cookie de regalo',
-      pointsRequired: 100,
-      pointsPerOrder: 20,
-      welcomeCouponCode: 'BOHEMIA15',
-      welcomeCouponBenefit: '15% off en tu próxima merienda',
+    loyaltyConfig: {
+      arsPerPoint: 1000,
+      welcomeBonusPoints: 5,
       rewards: [
         {
           id: 'reward-cookie',
-          title: 'Cookie de Chocolate y Nuez',
-          pointsCost: 30,
-          description: 'Cookie tibia artesanal de Sucré Salé',
+          title: 'Cookie de Chocolate & Nuez o Alfajor Artesanal',
+          pointsCost: 35,
+          description: 'Cookie tibia o alfajor artesanal de Sucré Salé (~4-5 visitas)',
         },
         {
           id: 'reward-flat-white',
-          title: 'Flat White / Café de Especialidad',
-          pointsCost: 50,
-          description: 'Espresso doble de especialidad a elección',
+          title: 'Flat White / Café de Especialidad a elección',
+          pointsCost: 60,
+          description: 'Espresso doble de especialidad con leche a elección (~7-8 visitas)',
         },
         {
           id: 'reward-brunch',
-          title: 'Desayuno Bohemia Completo',
-          pointsCost: 100,
-          description: 'Café de especialidad, tostón o bowl y jugo natural',
+          title: 'Desayuno o Merienda Bohemia Completa',
+          pointsCost: 120,
+          description: 'Café de especialidad, tostón o bowl y jugo natural (~14-15 visitas)',
         },
       ],
+    },
+    club: {
+      name: 'Club Bohemia',
+      rewardTitle: 'Desayuno o Merienda Bohemia Completa',
+      pointsRequired: 120,
+      welcomeCouponCode: 'BOHEMIA15',
+      welcomeCouponBenefit: '15% off en tu próxima merienda',
     },
     menu: [
       {
@@ -313,7 +315,6 @@ export const TENANTS: Record<string, TenantConfig> = {
     heroImageUrl:
       'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1200&q=80',
     tableCount: 8,
-    adminPin: '1234',
     theme: {
       brandPrimary: 'oklch(34% 0.082 252)',
       brandPrimaryForeground: 'oklch(98% 0.005 240)',
@@ -335,33 +336,36 @@ export const TENANTS: Record<string, TenantConfig> = {
       { id: 'dulce', label: 'Dulce & Pastelería' },
       { id: 'salado', label: 'Salado & Brunch' },
     ],
-    club: {
-      name: 'Club Origen',
-      rewardTitle: 'Filtrado V60 de cortesía',
-      pointsRequired: 100,
-      pointsPerOrder: 20,
-      welcomeCouponCode: 'ORIGEN15',
-      welcomeCouponBenefit: '15% off en bolsa de café en grano',
+    loyaltyConfig: {
+      arsPerPoint: 1000,
+      welcomeBonusPoints: 5,
       rewards: [
         {
           id: 'reward-origen-cookie',
-          title: 'Cookie de Avellanas',
-          pointsCost: 30,
-          description: 'Chocolate al 70% y avellanas tostadas con sal marina',
+          title: 'Cookie de Avellanas o Pieza de Panadería',
+          pointsCost: 35,
+          description: 'Chocolate al 70% y avellanas tostadas con sal marina (~4-5 visitas)',
         },
         {
           id: 'reward-origen-v60',
-          title: 'Filtrado V60 Colombia',
-          pointsCost: 50,
-          description: 'Tueste claro de especialidad recién filtrado',
+          title: 'Filtrado V60 / Café de Especialidad a elección',
+          pointsCost: 60,
+          description: 'Tueste claro de especialidad recién filtrado (~7-8 visitas)',
         },
         {
           id: 'reward-origen-brunch',
-          title: 'Desayuno Origen Completo',
-          pointsCost: 100,
-          description: 'Filtrado V60, focaccia con palta y prensado cítrico',
+          title: 'Desayuno o Merienda Origen Completa',
+          pointsCost: 120,
+          description: 'Filtrado V60, focaccia con palta y prensado cítrico (~14-15 visitas)',
         },
       ],
+    },
+    club: {
+      name: 'Club Origen',
+      rewardTitle: 'Desayuno o Merienda Origen Completa',
+      pointsRequired: 120,
+      welcomeCouponCode: 'ORIGEN15',
+      welcomeCouponBenefit: '15% off en bolsa de café en grano',
     },
     menu: [
       {
@@ -422,7 +426,16 @@ export const TENANTS: Record<string, TenantConfig> = {
 
 export const DEFAULT_TENANT_ID = 'bohemia'
 
+export function getTenantExact(tenantId?: string): TenantConfig | null {
+  if (!tenantId) return null
+  return TENANTS[tenantId.trim().toLowerCase()] ?? null
+}
+
 export function resolveTenant(tenantId?: string): TenantConfig {
-  if (!tenantId) return TENANTS[DEFAULT_TENANT_ID]
-  return TENANTS[tenantId.toLowerCase()] ?? TENANTS[DEFAULT_TENANT_ID]
+  return getTenantExact(tenantId) ?? TENANTS[DEFAULT_TENANT_ID]
+}
+
+export function getMaxRewardPoints(tenant: TenantConfig): number {
+  const costs = tenant.loyaltyConfig.rewards.map((r) => r.pointsCost)
+  return costs.length > 0 ? Math.max(...costs) : tenant.club.pointsRequired
 }

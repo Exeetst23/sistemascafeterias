@@ -146,8 +146,9 @@ export function AdminDashboardPage() {
 
   const { tenant, state, syncMode } = useTenantRealtime(tenantId, {
     onIncomingAlert: handleIncomingAlert,
-    pollIntervalMs: 2500,
+    pollIntervalMs: 4000,
     adminPin,
+    enabled: Boolean(adminPin),
   })
 
   useEffect(() => {
@@ -210,17 +211,17 @@ export function AdminDashboardPage() {
 
   return (
     <div className="min-h-dvh bg-background text-foreground">
-      {/* Barra superior Desktop-First */}
+      {/* Barra superior responsiva */}
       <header className="sticky top-0 z-30 border-b border-border bg-card/95 backdrop-blur-sm">
-        <div className="mx-auto max-w-[1400px] px-5 lg:px-8 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="mx-auto max-w-[1400px] px-4 sm:px-5 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <TenantLogo tenant={tenant} size="sm" />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="font-editorial text-lg font-semibold leading-tight truncate">
+                <h1 className="font-editorial text-base sm:text-lg font-semibold leading-tight truncate">
                   {tenant.name} · Caja y Salón
                 </h1>
-                <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-free-soft text-status-free px-2.5 py-0.5 text-xs font-semibold">
+                <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-free-soft text-status-free px-2.5 py-0.5 text-xs font-semibold shrink-0">
                   <span className="relative inline-flex size-2 items-center justify-center">
                     {!prefersReducedMotion && (
                       <motion.span
@@ -245,12 +246,14 @@ export function AdminDashboardPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <Button
               variant="outline"
               size="sm"
               onClick={handleToggleSound}
               title="Activar o silenciar alertas sonoras"
+              aria-label={soundEnabled ? 'Silenciar alertas sonoras' : 'Activar alertas sonoras'}
+              className="min-h-11"
             >
               {soundEnabled ? (
                 <>
@@ -269,10 +272,12 @@ export function AdminDashboardPage() {
               variant="ghost"
               size="sm"
               onClick={() => {
-                realtimeStore.resetDemo(tenant.id)
+                void realtimeStore.resetDemo(tenant.id)
                 setLiveBanner(null)
               }}
               title="Restablecer mesas y pedidos de demostración"
+              aria-label="Reiniciar demo"
+              className="min-h-11"
             >
               <RotateCcw className="size-4" />
               <span className="hidden lg:inline">Reiniciar demo</span>
@@ -285,6 +290,7 @@ export function AdminDashboardPage() {
               onClick={handleLockPanel}
               title="Bloquear panel con PIN"
               aria-label="Bloquear panel"
+              className="min-h-11"
             >
               <Lock className="size-4 text-muted-foreground" />
               <span className="hidden sm:inline">Bloquear panel</span>
@@ -294,10 +300,11 @@ export function AdminDashboardPage() {
               to={`/${tenant.id}?mesa=4`}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md bg-primary text-primary-foreground text-xs font-semibold hover:opacity-92 transition-opacity"
+              className="inline-flex items-center gap-1.5 min-h-11 px-3 rounded-md bg-primary text-primary-foreground text-xs font-semibold hover:opacity-92 transition-opacity shrink-0"
             >
               <ExternalLink className="size-3.5" />
-              Abrir Carta Mesa 4
+              <span className="sm:hidden">Carta</span>
+              <span className="hidden sm:inline">Abrir Carta Mesa 4</span>
             </Link>
           </div>
         </div>
@@ -858,12 +865,12 @@ export function AdminDashboardPage() {
                   </div>
 
                   <LayoutGroup id="admin-order-filter">
-                    <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs">
+                    <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs shrink-0">
                       <button
                         type="button"
                         onClick={() => setOrderFilter('all')}
                         className={cn(
-                          'relative rounded-md px-2.5 py-1 font-semibold cursor-pointer transition-colors select-none',
+                          'relative min-h-10 rounded-md px-3 py-1.5 font-semibold cursor-pointer transition-colors select-none',
                           orderFilter === 'all'
                             ? 'text-primary-foreground'
                             : 'text-muted-foreground hover:text-foreground'
@@ -883,7 +890,7 @@ export function AdminDashboardPage() {
                         type="button"
                         onClick={() => setOrderFilter('active')}
                         className={cn(
-                          'relative rounded-md px-2.5 py-1 font-semibold cursor-pointer transition-colors select-none',
+                          'relative min-h-10 rounded-md px-3 py-1.5 font-semibold cursor-pointer transition-colors select-none',
                           orderFilter === 'active'
                             ? 'text-primary-foreground'
                             : 'text-muted-foreground hover:text-foreground'
