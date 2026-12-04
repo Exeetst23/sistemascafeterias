@@ -12,17 +12,17 @@ interface MenuWelcomeSplashProps {
 
 type SplashPhase = 'entering' | 'exiting' | 'done'
 
-// Motion Identity: Premium Editorial (zero overshoot, smooth deceleration in, decisive curtain lift out)
-const EASE_EDITORIAL_OUT: [number, number, number, number] = [0.16, 1, 0.3, 1]
-const EASE_CURTAIN_OUT: [number, number, number, number] = [0.76, 0, 0.24, 1]
-const EASE_CONTENT_EXIT: [number, number, number, number] = [0.4, 0, 1, 1]
+// Motion Identity: Velvet Editorial (zero overshoot, unhurried silky deceleration & smooth curtain lift)
+const EASE_SILKY_OUT: [number, number, number, number] = [0.22, 1, 0.36, 1]
+const EASE_CURTAIN_SILK: [number, number, number, number] = [0.65, 0, 0.2, 1]
+const EASE_CONTENT_EXIT: [number, number, number, number] = [0.4, 0, 0.2, 1]
 
-// Exact 1.62s choreography budget (0.0-0.4s logo, 0.35-0.88s reveal, 0.88-1.18s hold, 1.18-1.62s curtain wipe)
-const AUTO_EXIT_DELAY_MS = 1180
-const REDUCED_MOTION_EXIT_DELAY_MS = 540
-const CURTAIN_EXIT_DURATION_S = 0.44
-const SKIP_EXIT_DURATION_S = 0.25
-const REDUCED_EXIT_DURATION_S = 0.16
+// ~2.52s choreography budget (0.04-0.68s logo, 0.38-1.42s editorial reveal, 1.42-1.82s hold, 1.82-2.52s velvet curtain wipe)
+const AUTO_EXIT_DELAY_MS = 1820
+const REDUCED_MOTION_EXIT_DELAY_MS = 750
+const CURTAIN_EXIT_DURATION_S = 0.7
+const SKIP_EXIT_DURATION_S = 0.36
+const REDUCED_EXIT_DURATION_S = 0.24
 
 function getStorageKey(tenantId: string): string {
   return `welcome_seen_${tenantId}`
@@ -187,10 +187,10 @@ export function MenuWelcomeSplash({
         isExiting
           ? {
               duration: exitDuration,
-              ease: prefersReducedMotion ? 'easeOut' : EASE_CURTAIN_OUT,
+              ease: prefersReducedMotion ? 'easeOut' : EASE_CURTAIN_SILK,
             }
           : {
-              duration: prefersReducedMotion ? 0.16 : 0,
+              duration: prefersReducedMotion ? 0.22 : 0,
               ease: 'easeOut',
             }
       }
@@ -218,12 +218,12 @@ export function MenuWelcomeSplash({
             ? { opacity: 0 }
             : prefersReducedMotion
               ? { opacity: 0.7 }
-              : { opacity: 1, scale: 1.02 }
+              : { opacity: 1, scale: 1.03 }
         }
         transition={
           isExiting
-            ? { duration: Math.min(exitDuration, 0.25), ease: EASE_CONTENT_EXIT }
-            : { duration: 0.9, ease: EASE_EDITORIAL_OUT }
+            ? { duration: Math.min(exitDuration, 0.42), ease: EASE_CONTENT_EXIT }
+            : { duration: 1.4, ease: EASE_SILKY_OUT }
         }
         style={{
           backgroundImage: `
@@ -240,29 +240,29 @@ export function MenuWelcomeSplash({
           isExiting
             ? prefersReducedMotion
               ? { opacity: 0 }
-              : { opacity: 0, y: -20 }
+              : { opacity: 0, y: -26 }
             : { opacity: 1, y: 0 }
         }
         transition={
           isExiting
             ? {
-                duration: prefersReducedMotion ? 0.14 : wasSkipped ? 0.16 : 0.26,
+                duration: prefersReducedMotion ? 0.2 : wasSkipped ? 0.24 : 0.46,
                 ease: EASE_CONTENT_EXIT,
               }
-            : { duration: 0.2 }
+            : { duration: 0.3 }
         }
         className="relative z-10 flex w-full max-w-[330px] flex-col items-center text-center"
       >
-        {/* 0.0s – 0.4s: Medallón del logo con escalado suave (0.92 -> 1) y halo concéntrico */}
+        {/* 0.04s – 0.68s: Medallón del logo con escalado sedoso y halo concéntrico */}
         <div className="relative flex items-center justify-center mb-6">
           <motion.span
             aria-hidden="true"
-            initial={prefersReducedMotion ? { opacity: 0.65 } : { opacity: 0, scale: 0.85 }}
-            animate={{ opacity: 0.65, scale: 1 }}
+            initial={prefersReducedMotion ? { opacity: 0.65 } : { opacity: 0, scale: 0.84 }}
+            animate={{ opacity: 0.68, scale: 1 }}
             transition={{
-              duration: prefersReducedMotion ? 0.16 : 0.46,
-              delay: prefersReducedMotion ? 0 : 0.06,
-              ease: EASE_EDITORIAL_OUT,
+              duration: prefersReducedMotion ? 0.22 : 0.72,
+              delay: prefersReducedMotion ? 0 : 0.14,
+              ease: EASE_SILKY_OUT,
             }}
             style={{
               borderColor: 'color-mix(in oklab, var(--brand-secondary) 32%, transparent)',
@@ -271,11 +271,14 @@ export function MenuWelcomeSplash({
           />
 
           <motion.div
-            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.92 }}
-            animate={{ opacity: 1, scale: 1 }}
+            initial={
+              prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.9, y: 8 }
+            }
+            animate={{ opacity: 1, scale: 1, y: 0 }}
             transition={{
-              duration: prefersReducedMotion ? 0.16 : 0.4,
-              ease: EASE_EDITORIAL_OUT,
+              duration: prefersReducedMotion ? 0.22 : 0.64,
+              delay: prefersReducedMotion ? 0 : 0.04,
+              ease: EASE_SILKY_OUT,
             }}
             style={{
               boxShadow:
@@ -291,15 +294,15 @@ export function MenuWelcomeSplash({
           </motion.div>
         </div>
 
-        {/* 0.35s – 0.80s: Revelado tipográfico enmascarado (masked slide-up) del nombre del comercio */}
+        {/* 0.38s – 1.04s: Revelado tipográfico enmascarado (masked slide-up) del nombre del comercio */}
         <div className="w-full overflow-hidden py-1 -my-1">
           <motion.h2
-            initial={prefersReducedMotion ? { opacity: 0 } : { y: '108%', opacity: 0.01 }}
+            initial={prefersReducedMotion ? { opacity: 0 } : { y: '105%', opacity: 0.01 }}
             animate={{ y: '0%', opacity: 1 }}
             transition={{
-              duration: prefersReducedMotion ? 0.16 : 0.45,
-              delay: prefersReducedMotion ? 0 : 0.35,
-              ease: EASE_EDITORIAL_OUT,
+              duration: prefersReducedMotion ? 0.22 : 0.66,
+              delay: prefersReducedMotion ? 0 : 0.38,
+              ease: EASE_SILKY_OUT,
             }}
             className="font-editorial text-[32px] sm:text-[36px] font-semibold leading-[1.12] tracking-tight text-foreground text-balance"
           >
@@ -307,7 +310,7 @@ export function MenuWelcomeSplash({
           </motion.h2>
         </div>
 
-        {/* 0.46s – 0.86s: Línea divisoria fina dibujada desde el centro */}
+        {/* 0.58s – 1.18s: Línea divisoria fina dibujada desde el centro */}
         <div
           aria-hidden="true"
           className="relative mt-4 mb-3.5 flex w-28 items-center justify-center"
@@ -316,9 +319,9 @@ export function MenuWelcomeSplash({
             initial={prefersReducedMotion ? { opacity: 1 } : { scaleX: 0, opacity: 0 }}
             animate={{ scaleX: 1, opacity: 1 }}
             transition={{
-              duration: prefersReducedMotion ? 0.16 : 0.4,
-              delay: prefersReducedMotion ? 0 : 0.46,
-              ease: EASE_EDITORIAL_OUT,
+              duration: prefersReducedMotion ? 0.22 : 0.6,
+              delay: prefersReducedMotion ? 0 : 0.58,
+              ease: EASE_SILKY_OUT,
             }}
             style={{
               transformOrigin: 'center',
@@ -331,23 +334,23 @@ export function MenuWelcomeSplash({
             initial={prefersReducedMotion ? { opacity: 1 } : { scale: 0, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
             transition={{
-              duration: prefersReducedMotion ? 0.14 : 0.28,
-              delay: prefersReducedMotion ? 0 : 0.52,
-              ease: EASE_EDITORIAL_OUT,
+              duration: prefersReducedMotion ? 0.18 : 0.42,
+              delay: prefersReducedMotion ? 0 : 0.68,
+              ease: EASE_SILKY_OUT,
             }}
             className="absolute size-1.5 rotate-45 rounded-[1px] bg-accent"
           />
         </div>
 
-        {/* 0.54s – 0.88s: Tagline editorial multi-tenant */}
+        {/* 0.72s – 1.28s: Tagline editorial multi-tenant */}
         {tenant.tagline && (
           <motion.p
-            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{
-              duration: prefersReducedMotion ? 0.16 : 0.34,
-              delay: prefersReducedMotion ? 0 : 0.54,
-              ease: EASE_EDITORIAL_OUT,
+              duration: prefersReducedMotion ? 0.22 : 0.56,
+              delay: prefersReducedMotion ? 0 : 0.72,
+              ease: EASE_SILKY_OUT,
             }}
             className="max-w-[276px] text-[13px] leading-relaxed text-muted-foreground text-balance"
           >
@@ -355,16 +358,16 @@ export function MenuWelcomeSplash({
           </motion.p>
         )}
 
-        {/* 0.58s – 0.90s: Badge sutil con mesa activa o Carta Digital */}
+        {/* 0.88s – 1.42s: Badge sutil con mesa activa o Carta Digital */}
         <motion.div
           initial={
-            prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.97 }
+            prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.96 }
           }
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{
-            duration: prefersReducedMotion ? 0.16 : 0.32,
-            delay: prefersReducedMotion ? 0 : 0.58,
-            ease: EASE_EDITORIAL_OUT,
+            duration: prefersReducedMotion ? 0.22 : 0.54,
+            delay: prefersReducedMotion ? 0 : 0.88,
+            ease: EASE_SILKY_OUT,
           }}
           className="mt-5"
         >
@@ -385,11 +388,11 @@ export function MenuWelcomeSplash({
       <motion.span
         aria-hidden="true"
         initial={{ opacity: 0 }}
-        animate={isExiting ? { opacity: 0 } : { opacity: 0.65 }}
+        animate={isExiting ? { opacity: 0 } : { opacity: 0.62 }}
         transition={{
-          duration: isExiting ? 0.15 : 0.3,
-          delay: isExiting ? 0 : prefersReducedMotion ? 0 : 0.68,
-          ease: EASE_EDITORIAL_OUT,
+          duration: isExiting ? 0.22 : 0.45,
+          delay: isExiting ? 0 : prefersReducedMotion ? 0 : 1.05,
+          ease: EASE_SILKY_OUT,
         }}
         className="pointer-events-none absolute bottom-safe left-1/2 -translate-x-1/2 pb-2 text-[11px] font-medium text-muted-foreground whitespace-nowrap"
       >
