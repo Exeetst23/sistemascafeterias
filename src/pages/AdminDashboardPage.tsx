@@ -119,8 +119,9 @@ export function AdminDashboardPage() {
     [soundEnabled]
   )
 
-  const { tenant, state } = useTenantRealtime(tenantId, {
+  const { tenant, state, syncMode } = useTenantRealtime(tenantId, {
     onIncomingAlert: handleIncomingAlert,
+    pollIntervalMs: 2500,
   })
 
   useEffect(() => {
@@ -191,7 +192,7 @@ export function AdminDashboardPage() {
                     )}
                     <span className="relative size-1.5 rounded-full bg-status-free" />
                   </span>
-                  En vivo
+                  {syncMode === 'cloud' ? 'En vivo · D1' : 'En vivo'}
                 </span>
               </div>
               <p className="text-xs text-muted-foreground truncate">
@@ -322,7 +323,14 @@ export function AdminDashboardPage() {
                   </motion.div>
                 )}
                 <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
-                  <Button variant="outline" size="sm" onClick={() => setLiveBanner(null)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      realtimeStore.acknowledgeAlerts(tenant.id)
+                      setLiveBanner(null)
+                    }}
+                  >
                     Entendido
                   </Button>
                 </motion.div>

@@ -47,7 +47,9 @@ const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1]
 export function ClientMenuPage() {
   const { tenantId } = useParams()
   const [searchParams, setSearchParams] = useSearchParams()
-  const { tenant, state } = useTenantRealtime(tenantId)
+  const { tenant, state } = useTenantRealtime(tenantId, {
+    pollIntervalMs: 5000,
+  })
   const prefersReducedMotion = useReducedMotion()
 
   const parsedMesa = Number(searchParams.get('mesa'))
@@ -129,6 +131,20 @@ export function ClientMenuPage() {
   }, [toast])
 
   const tableState = state.tables[tableNumber]
+  const prevTableStatusRef = useRef(tableState?.status)
+
+  useEffect(() => {
+    if (
+      prevTableStatusRef.current === 'calling_waiter' &&
+      tableState?.status &&
+      tableState.status !== 'calling_waiter'
+    ) {
+      setWaiterCooldown(0)
+      setToast('¡Listo! El mozo ya atendió tu llamado')
+    }
+    prevTableStatusRef.current = tableState?.status
+  }, [tableState?.status])
+
   const tableOrders = useMemo(
     () => state.orders.filter((o) => o.tableNumber === tableNumber),
     [state.orders, tableNumber]

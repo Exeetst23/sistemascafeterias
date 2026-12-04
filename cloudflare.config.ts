@@ -1,9 +1,10 @@
-import { defineConfig } from 'cf/config'
+import { bindings, defineConfig } from 'cf/config'
 
 export default defineConfig({
   worker: {
     name: 'bohemia-cafe',
-    compatibilityDate: '2026-12-03',
+    compatibilityDate: '2026-12-04',
+    entrypoint: './worker/index.ts',
     observability: {
       enabled: true,
       traces: {
@@ -12,6 +13,13 @@ export default defineConfig({
     },
     assets: {
       notFoundHandling: 'single-page-application',
+      runWorkerFirst: ['/api/*'],
+    },
+    env: {
+      DB: bindings.d1({
+        id: '7baa1a83-5d16-4526-a5b2-8423866599b8',
+        name: 'sistemascafeterias-db',
+      }),
     },
   },
 })

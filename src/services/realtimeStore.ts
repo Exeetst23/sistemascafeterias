@@ -10,15 +10,21 @@ import type {
   TenantRuntimeState,
 } from '@/types/domain'
 
+export type SyncMode = 'cloud' | 'local'
+
 /**
- * Interfaz abstraída del motor en tiempo real.
- * Implementación actual: BroadcastChannel + localStorage (cero backend requerido para demo).
- * Migración a Firebase Firestore: reemplazar por listeners `onSnapshot` sobre
- * `tenants/{tenantId}/tables`, `tenants/{tenantId}/orders` y `tenants/{tenantId}/clubMembers`.
+ * Motor en tiempo real multi-dispositivo respaldado por Cloudflare D1 (`/api/:tenantId/*`).
+ * Mantiene caché optimista local + BroadcastChannel para 0 ms de latencia en el mismo navegador
+ * y fallback transparente si el entorno corre sin backend Worker.
  */
 export interface RealtimeRepository {
   getState(tenantId: string): TenantRuntimeState
-  subscribe(tenantId: string, listener: (state: TenantRuntimeState, alert?: LiveAlert) => void): () => void
+  getSyncMode(): SyncMode
+  syncFromCloud(tenantId: string): Promise<{ state: TenantRuntimeState; connected: boolean }>
+  subscribe(
+    tenantId: string,
+    listener: (state: TenantRuntimeState, alert?: LiveAlert, mode?: SyncMode) => void
+  ): () => void
   submitOrder(tenantId: string, tableNumber: number, items: CartItem[], customerName?: string): Order
   callWaiter(tenantId: string, tableNumber: number): LiveAlert
   requestBill(tenantId: string, tableNumber: number, paymentMethod: PaymentMethod): LiveAlert
@@ -67,7 +73,6 @@ function createInitialState(tenantId: string): TenantRuntimeState {
     }
   }
 
-  // Semilla realista para que el panel /admin arranque vivo, dejando la Mesa 4 libre para la demo.
   const firstCoffee = tenant.menu[0]
   const sweetItem = tenant.menu.find((m) => m.category === 'dulce') ?? tenant.menu[0]
   const freshItem = tenant.menu.find((m) => m.category === 'jugos') ?? tenant.menu[0]
@@ -164,7 +169,7 @@ function createInitialState(tenantId: string): TenantRuntimeState {
 
   const seedMembers: ClubMember[] = [
     {
-      id: 'mem-1',
+      id: `${tenant.id}-mem-1`,
       tenantId: tenant.id,
       name: 'Camila Pereyra',
       whatsapp: '+54 9 3482 541290',
@@ -177,7 +182,7 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       welcomeCouponRedeemed: true,
     },
     {
-      id: 'mem-2',
+      id: `${tenant.id}-mem-2`,
       tenantId: tenant.id,
       name: 'Luciano Benítez',
       whatsapp: '+54 9 3482 612044',
@@ -190,7 +195,7 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       welcomeCouponRedeemed: true,
     },
     {
-      id: 'mem-3',
+      id: `${tenant.id}-mem-3`,
       tenantId: tenant.id,
       name: 'Sofía Nardelli',
       whatsapp: '+54 9 3482 409812',
@@ -203,7 +208,7 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       welcomeCouponRedeemed: false,
     },
     {
-      id: 'mem-4',
+      id: `${tenant.id}-mem-4`,
       tenantId: tenant.id,
       name: 'Martín Sponton',
       whatsapp: '+54 9 3482 587321',
@@ -216,7 +221,7 @@ function createInitialState(tenantId: string): TenantRuntimeState {
       welcomeCouponRedeemed: true,
     },
     {
-      id: 'mem-5',
+      id: `${tenant.id}-mem-5`,
       tenantId: tenant.id,
       name: 'Valentina Cian',
       whatsapp: '+54 9 3482 663109',
@@ -244,9 +249,45 @@ function storageKey(tenantId: string): string {
   return `${STORAGE_PREFIX}${tenantId}`
 }
 
-class LocalRealtimeStore implements RealtimeRepository {
+function apiBase(tenantId: string): string {
+  return `/api/${encodeURIComponent(tenantId)}`
+}
+
+function isValidState(value: unknown): value is TenantRuntimeState {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Partial<TenantRuntimeState>
+  return Boolean(
+    candidate.tenantId &&
+      candidate.tables &&
+      typeof candidate.tables === 'object' &&
+      Array.isArray(candidate.orders) &&
+      Array.isArray(candidate.clubMembers)
+  )
+}
+
+class CloudRealtimeStore implements RealtimeRepository {
   private channels = new Map<string, BroadcastChannel>()
-  private listeners = new Map<string, Set<(state: TenantRuntimeState, alert?: LiveAlert) => void>>()
+  private listeners = new Map<
+    string,
+    Set<(state: TenantRuntimeState, alert?: LiveAlert, mode?: SyncMode) => void>
+  >()
+  private seenAlertIds = new Map<string, Set<string>>()
+  private initializedCloudTenants = new Set<string>()
+  private pendingMutations = new Map<string, number>()
+  private syncMode: SyncMode = 'local'
+
+  getSyncMode(): SyncMode {
+    return this.syncMode
+  }
+
+  private getSeenSet(tenantId: string): Set<string> {
+    let set = this.seenAlertIds.get(tenantId)
+    if (!set) {
+      set = new Set<string>()
+      this.seenAlertIds.set(tenantId, set)
+    }
+    return set
+  }
 
   private getChannel(tenantId: string): BroadcastChannel | null {
     if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null
@@ -256,6 +297,9 @@ class LocalRealtimeStore implements RealtimeRepository {
       ch.onmessage = (event: MessageEvent<BroadcastPayload>) => {
         const data = event.data
         if (!data || data.senderId === TAB_SENDER_ID) return
+        if (data.alert) {
+          this.getSeenSet(tenantId).add(data.alert.id)
+        }
         this.emitLocal(tenantId, data.state, data.alert)
       }
       this.channels.set(tenantId, ch)
@@ -266,7 +310,15 @@ class LocalRealtimeStore implements RealtimeRepository {
   private emitLocal(tenantId: string, state: TenantRuntimeState, alert?: LiveAlert): void {
     const subs = this.listeners.get(tenantId)
     if (!subs) return
-    subs.forEach((fn) => fn(state, alert))
+    subs.forEach((fn) => fn(state, alert, this.syncMode))
+  }
+
+  private persistCache(tenantId: string, state: TenantRuntimeState): void {
+    try {
+      localStorage.setItem(storageKey(tenantId), JSON.stringify(state))
+    } catch {
+      // Ignorar cuota llena en navegación privada
+    }
   }
 
   private saveAndBroadcast(
@@ -278,11 +330,10 @@ class LocalRealtimeStore implements RealtimeRepository {
       ...state,
       updatedAt: new Date().toISOString(),
     }
-    try {
-      localStorage.setItem(storageKey(tenantId), JSON.stringify(stamped))
-    } catch {
-      // Ignorar cuota llena en modo privado
+    if (alert) {
+      this.getSeenSet(tenantId).add(alert.id)
     }
+    this.persistCache(tenantId, stamped)
 
     const payload: BroadcastPayload = {
       tenantId,
@@ -295,13 +346,125 @@ class LocalRealtimeStore implements RealtimeRepository {
     return stamped
   }
 
+  private applyCloudState(
+    tenantId: string,
+    remoteState: TenantRuntimeState,
+    options?: { suppressAlerts?: boolean }
+  ): TenantRuntimeState {
+    this.syncMode = 'cloud'
+    const seen = this.getSeenSet(tenantId)
+    const isFirstCloudLoad = !this.initializedCloudTenants.has(tenantId)
+    this.initializedCloudTenants.add(tenantId)
+
+    let newlyArrivedAlert: LiveAlert | undefined
+
+    if (isFirstCloudLoad || options?.suppressAlerts) {
+      for (const alert of remoteState.alerts) {
+        seen.add(alert.id)
+      }
+    } else {
+      for (const alert of remoteState.alerts) {
+        if (!seen.has(alert.id)) {
+          seen.add(alert.id)
+          if (!alert.acknowledged && !newlyArrivedAlert) {
+            newlyArrivedAlert = alert
+          }
+        }
+      }
+    }
+
+    this.persistCache(tenantId, remoteState)
+    this.emitLocal(tenantId, remoteState, newlyArrivedAlert)
+    return remoteState
+  }
+
+  private async runCloudMutation(
+    tenantId: string,
+    path: string,
+    method: 'POST' | 'PATCH' | 'PUT',
+    body: unknown,
+    options?: { clearSeenAlerts?: boolean }
+  ): Promise<void> {
+    if (typeof fetch === 'undefined') return
+    const currentPending = this.pendingMutations.get(tenantId) ?? 0
+    this.pendingMutations.set(tenantId, currentPending + 1)
+
+    try {
+      const res = await fetch(`${apiBase(tenantId)}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+
+      if (!res.ok) return
+      const payload = (await res.json()) as { state?: TenantRuntimeState }
+      if (options?.clearSeenAlerts) {
+        this.getSeenSet(tenantId).clear()
+      }
+      if (isValidState(payload.state)) {
+        // Las alertas originadas por esta misma pestaña no deben volver a sonar aquí.
+        this.applyCloudState(tenantId, payload.state, { suppressAlerts: true })
+      }
+    } catch {
+      this.syncMode = 'local'
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(tenantId) ?? 1) - 1)
+      this.pendingMutations.set(tenantId, remaining)
+    }
+  }
+
+  async syncFromCloud(
+    tenantId: string
+  ): Promise<{ state: TenantRuntimeState; connected: boolean }> {
+    const resolved = resolveTenant(tenantId).id
+    if (typeof fetch === 'undefined') {
+      return { state: this.getState(resolved), connected: false }
+    }
+
+    // Evitar pisar un cambio optimista mientras la mutación todavía viaja a D1.
+    if ((this.pendingMutations.get(resolved) ?? 0) > 0) {
+      return { state: this.getState(resolved), connected: this.syncMode === 'cloud' }
+    }
+
+    try {
+      const res = await fetch(`${apiBase(resolved)}/state`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      })
+
+      if (!res.ok) {
+        this.syncMode = 'local'
+        return { state: this.getState(resolved), connected: false }
+      }
+
+      const contentType = res.headers.get('content-type') ?? ''
+      if (!contentType.includes('application/json')) {
+        this.syncMode = 'local'
+        return { state: this.getState(resolved), connected: false }
+      }
+
+      const data: unknown = await res.json()
+      if (!isValidState(data)) {
+        this.syncMode = 'local'
+        return { state: this.getState(resolved), connected: false }
+      }
+
+      const reconciled = this.applyCloudState(resolved, data)
+      return { state: reconciled, connected: true }
+    } catch {
+      this.syncMode = 'local'
+      return { state: this.getState(resolved), connected: false }
+    }
+  }
+
   getState(tenantId: string): TenantRuntimeState {
     const resolved = resolveTenant(tenantId).id
     try {
       const raw = localStorage.getItem(storageKey(resolved))
       if (raw) {
-        const parsed = JSON.parse(raw) as TenantRuntimeState
-        if (parsed && parsed.tables && Array.isArray(parsed.orders)) {
+        const parsed: unknown = JSON.parse(raw)
+        if (isValidState(parsed)) {
           return parsed
         }
       }
@@ -309,17 +472,13 @@ class LocalRealtimeStore implements RealtimeRepository {
       // Si el JSON está corrupto regeneramos semilla
     }
     const fresh = createInitialState(resolved)
-    try {
-      localStorage.setItem(storageKey(resolved), JSON.stringify(fresh))
-    } catch {
-      // Ignorar
-    }
+    this.persistCache(resolved, fresh)
     return fresh
   }
 
   subscribe(
     tenantId: string,
-    listener: (state: TenantRuntimeState, alert?: LiveAlert) => void
+    listener: (state: TenantRuntimeState, alert?: LiveAlert, mode?: SyncMode) => void
   ): () => void {
     const resolved = resolveTenant(tenantId).id
     this.getChannel(resolved)
@@ -334,9 +493,19 @@ class LocalRealtimeStore implements RealtimeRepository {
     const onStorage = (e: StorageEvent) => {
       if (e.key !== storageKey(resolved) || !e.newValue) return
       try {
-        const next = JSON.parse(e.newValue) as TenantRuntimeState
+        const next: unknown = JSON.parse(e.newValue)
+        if (!isValidState(next)) return
         const newestAlert = next.alerts[0]
-        listener(next, newestAlert && !newestAlert.acknowledged ? newestAlert : undefined)
+        const unseen =
+          newestAlert &&
+          !newestAlert.acknowledged &&
+          !this.getSeenSet(resolved).has(newestAlert.id)
+        if (unseen && newestAlert) {
+          this.getSeenSet(resolved).add(newestAlert.id)
+          listener(next, newestAlert, this.syncMode)
+        } else {
+          listener(next, undefined, this.syncMode)
+        }
       } catch {
         // Ignorar
       }
@@ -360,10 +529,16 @@ class LocalRealtimeStore implements RealtimeRepository {
     const state = this.getState(resolved)
     const now = new Date().toISOString()
     const total = items.reduce((acc, item) => acc + item.unitPrice * item.quantity, 0)
+    const itemCount = items.reduce((s, i) => s + i.quantity, 0)
 
-    const orderNumber = 100 + state.orders.length + 1
+    const orderNumber = 101 + state.orders.length
+    const suffix =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID().slice(0, 4).toUpperCase()
+        : Math.random().toString(36).slice(2, 6).toUpperCase()
+
     const order: Order = {
-      id: `ORD-${resolved.slice(0, 3).toUpperCase()}-${orderNumber}`,
+      id: `ORD-${resolved.slice(0, 3).toUpperCase()}-${orderNumber}-${suffix}`,
       tenantId: resolved,
       tableNumber,
       items,
@@ -393,11 +568,11 @@ class LocalRealtimeStore implements RealtimeRepository {
     }
 
     const alert: LiveAlert = {
-      id: `alert_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: `alert_${Date.now()}_${suffix}`,
       tenantId: resolved,
       type: 'order',
       tableNumber,
-      message: `Mesa ${tableNumber} envió un pedido (${items.reduce((s, i) => s + i.quantity, 0)} ítems)`,
+      message: `Mesa ${tableNumber} envió un pedido (${itemCount} ${itemCount === 1 ? 'ítem' : 'ítems'})`,
       createdAt: now,
       acknowledged: false,
     }
@@ -412,6 +587,13 @@ class LocalRealtimeStore implements RealtimeRepository {
       },
       alert
     )
+
+    void this.runCloudMutation(resolved, '/orders', 'POST', {
+      id: order.id,
+      tableNumber,
+      items,
+      customerName,
+    })
 
     return order
   }
@@ -454,6 +636,11 @@ class LocalRealtimeStore implements RealtimeRepository {
       },
       alert
     )
+
+    void this.runCloudMutation(resolved, `/tables/${tableNumber}`, 'PATCH', {
+      action: 'call_waiter',
+      status: 'calling_waiter',
+    })
 
     return alert
   }
@@ -504,6 +691,12 @@ class LocalRealtimeStore implements RealtimeRepository {
       alert
     )
 
+    void this.runCloudMutation(resolved, `/tables/${tableNumber}`, 'PATCH', {
+      action: 'request_bill',
+      status: 'requesting_bill',
+      paymentMethod,
+    })
+
     return alert
   }
 
@@ -520,6 +713,13 @@ class LocalRealtimeStore implements RealtimeRepository {
       ...state,
       orders: nextOrders,
     })
+
+    void this.runCloudMutation(
+      resolved,
+      `/orders/${encodeURIComponent(orderId)}/status`,
+      'PATCH',
+      { status }
+    )
   }
 
   markTableAttended(tenantId: string, tableNumber: number): void {
@@ -528,7 +728,8 @@ class LocalRealtimeStore implements RealtimeRepository {
     const table = state.tables[tableNumber]
     if (!table) return
 
-    const nextStatus = table.currentTotal > 0 || table.activeOrderIds.length > 0 ? 'occupied' : 'free'
+    const nextStatus =
+      table.currentTotal > 0 || table.activeOrderIds.length > 0 ? 'occupied' : 'free'
 
     this.saveAndBroadcast(resolved, {
       ...state,
@@ -544,6 +745,11 @@ class LocalRealtimeStore implements RealtimeRepository {
       alerts: state.alerts.map((a) =>
         a.tableNumber === tableNumber ? { ...a, acknowledged: true } : a
       ),
+    })
+
+    void this.runCloudMutation(resolved, `/tables/${tableNumber}`, 'PATCH', {
+      action: 'mark_attended',
+      status: nextStatus,
     })
   }
 
@@ -577,6 +783,11 @@ class LocalRealtimeStore implements RealtimeRepository {
         a.tableNumber === tableNumber ? { ...a, acknowledged: true } : a
       ),
     })
+
+    void this.runCloudMutation(resolved, `/tables/${tableNumber}`, 'PATCH', {
+      action: 'close_table',
+      status: 'free',
+    })
   }
 
   registerClubMember(tenantId: string, name: string, whatsapp: string): ClubMember {
@@ -593,8 +804,13 @@ class LocalRealtimeStore implements RealtimeRepository {
       return existing
     }
 
+    const id =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? `mem_${crypto.randomUUID().slice(0, 12)}`
+        : `mem_${Date.now()}`
+
     const member: ClubMember = {
-      id: `mem_${Date.now()}`,
+      id,
       tenantId: tenant.id,
       name: name.trim(),
       whatsapp: cleanWa,
@@ -626,6 +842,13 @@ class LocalRealtimeStore implements RealtimeRepository {
       alert
     )
 
+    void this.runCloudMutation(tenant.id, '/club', 'POST', {
+      action: 'register',
+      id: member.id,
+      name: member.name,
+      whatsapp: member.whatsapp,
+    })
+
     return member
   }
 
@@ -648,6 +871,12 @@ class LocalRealtimeStore implements RealtimeRepository {
           : m
       ),
     })
+
+    void this.runCloudMutation(resolved, '/club', 'POST', {
+      action: 'add_points',
+      memberId,
+      pointsDelta,
+    })
   }
 
   acknowledgeAlerts(tenantId: string): void {
@@ -657,13 +886,20 @@ class LocalRealtimeStore implements RealtimeRepository {
       ...state,
       alerts: state.alerts.map((a) => ({ ...a, acknowledged: true })),
     })
+
+    void this.runCloudMutation(resolved, '/alerts/ack', 'POST', {})
   }
 
   resetDemo(tenantId: string): TenantRuntimeState {
     const resolved = resolveTenant(tenantId).id
+    this.getSeenSet(resolved).clear()
     const fresh = createInitialState(resolved)
-    return this.saveAndBroadcast(resolved, fresh)
+    const result = this.saveAndBroadcast(resolved, fresh)
+
+    void this.runCloudMutation(resolved, '/reset', 'POST', {}, { clearSeenAlerts: true })
+
+    return result
   }
 }
 
-export const realtimeStore: RealtimeRepository = new LocalRealtimeStore()
+export const realtimeStore: RealtimeRepository = new CloudRealtimeStore()
