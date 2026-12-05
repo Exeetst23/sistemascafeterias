@@ -80,6 +80,7 @@ export interface TenantConfig {
   whatsappPhone: string
   hours: string
   bakeryPartner?: string
+  bakeryPartnerUrl?: string
   petFriendly?: boolean
   logoUrl: string
   heroImageUrl: string

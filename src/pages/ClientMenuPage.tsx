@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 import confetti from 'canvas-confetti'
 import {
   AnimatePresence,
@@ -9,11 +9,11 @@ import {
   useReducedMotion,
 } from 'motion/react'
 import {
+  ArrowUpRight,
   BellRing,
   CheckCircle2,
-  ChevronDown,
   Gift,
-  LayoutDashboard,
+  Heart,
   MapPin,
   PawPrint,
   Plus,
@@ -71,16 +71,35 @@ function launchOrderPointsConfetti() {
   }
 }
 
+function InstagramIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+      <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+      <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+    </svg>
+  )
+}
+
 export function ClientMenuPage() {
   const { tenantId } = useParams()
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams] = useSearchParams()
   const [pollIntervalMs, setPollIntervalMs] = useState(20000)
   const { tenant, state } = useTenantRealtime(tenantId, {
     pollIntervalMs,
   })
   const prefersReducedMotion = useReducedMotion()
 
-  const rawMesa = searchParams.get('mesa')
+  const rawMesa = searchParams.get('mesa') ?? searchParams.get('table')
   const parsedMesa =
     rawMesa !== null && rawMesa.trim() !== '' ? Number(rawMesa) : Number.NaN
   const hasExplicitTable =
@@ -90,8 +109,6 @@ export function ClientMenuPage() {
 
   const [activeCategory, setActiveCategory] = useState<'all' | MenuCategoryId>('all')
   const [onlySinTacc, setOnlySinTacc] = useState(false)
-  const [tableMenuOpen, setTableMenuOpen] = useState(false)
-  const tableSwitcherRef = useRef<HTMLDivElement>(null)
 
   const [cart, setCart] = useState<CartItem[]>([])
   const [selectedProduct, setSelectedProduct] = useState<MenuItem | null>(null)
@@ -154,29 +171,6 @@ export function ClientMenuPage() {
   }, [tenant.name, tableNumber])
 
   useEffect(() => {
-    if (!tableMenuOpen) return
-    const handlePointerDown = (event: MouseEvent) => {
-      if (
-        tableSwitcherRef.current &&
-        !tableSwitcherRef.current.contains(event.target as Node)
-      ) {
-        setTableMenuOpen(false)
-      }
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setTableMenuOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', handlePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [tableMenuOpen])
-
-  useEffect(() => {
     if (waiterCooldown <= 0) return
     const timer = window.setInterval(() => {
       setWaiterCooldown((sec) => (sec <= 1 ? 0 : sec - 1))
@@ -209,6 +203,13 @@ export function ClientMenuPage() {
     () => state.orders.filter((o) => o.tableNumber === tableNumber),
     [state.orders, tableNumber]
   )
+
+  const activeBillOrders = useMemo(() => {
+    const activeIds = tableState?.activeOrderIds ?? []
+    if (activeIds.length === 0) return []
+    const idSet = new Set(activeIds)
+    return tableOrders.filter((ord) => idSet.has(ord.id))
+  }, [tableOrders, tableState?.activeOrderIds])
 
   // Polling adaptativo: 8s si la mesa tiene pedidos/alertas activos; 20s navegando la carta
   const hasActiveTableActivity =
@@ -442,12 +443,6 @@ export function ClientMenuPage() {
     setToast(`¡Canje enviado a barra para la Mesa ${tableNumber}! · ${rewardTitle}`)
   }
 
-  const handleSelectTable = (num: number) => {
-    setSearchParams({ mesa: String(num) }, { replace: true })
-    setTableMenuOpen(false)
-    setToast(`Cambiaste a Mesa ${num}`)
-  }
-
   const showWaiterBanner = waiterCooldown > 0 || tableState?.status === 'calling_waiter'
   const showFloatingBar = cartCount > 0 || tableOrders.length > 0
   const filterKey = `${activeCategory}-${onlySinTacc ? 'tacc' : 'all'}`
@@ -491,102 +486,57 @@ export function ClientMenuPage() {
               </div>
             </div>
 
-            {/* Indicador Mesa + Selector discreto para demo */}
+            {/* Indicador fijo de Mesa (definida por el QR escaneado) */}
             <div
-              ref={tableSwitcherRef}
-              className="relative flex items-center gap-1.5 shrink-0"
+              data-testid="table-qr-badge"
+              aria-label={`Mesa ${tableNumber} asignada por QR`}
+              className="inline-flex shrink-0 items-center gap-2 rounded-full border border-border bg-subtle/75 px-3.5 py-1.5 shadow-[0_1px_0_rgba(0,0,0,0.03)] select-none"
             >
-              <motion.button
-                type="button"
-                whileTap={{ scale: 0.96 }}
-                transition={TACTILE_SPRING}
-                onClick={() => setTableMenuOpen((v) => !v)}
-                aria-expanded={tableMenuOpen}
-                aria-label="Cambiar número de mesa"
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary text-primary-foreground px-3.5 py-2 text-xs font-semibold cursor-pointer hover:opacity-92 transition-opacity shadow-xs"
-              >
-                <span className="relative flex size-2 shrink-0" aria-hidden="true">
-                  <span className="absolute inline-flex size-full animate-ping rounded-full bg-accent opacity-80" />
-                  <span className="relative inline-flex size-2 rounded-full bg-accent" />
+              <span
+                className="size-1.5 rounded-full bg-primary/85 shrink-0"
+                aria-hidden="true"
+              />
+              <span className="flex items-baseline gap-1.5 leading-none">
+                <span className="text-[11px] font-medium uppercase tracking-[0.06em] text-muted-foreground">
+                  Mesa
                 </span>
-                <span>Mesa {tableNumber}</span>
-                <motion.span
-                  animate={{ rotate: tableMenuOpen ? 180 : 0 }}
-                  transition={CATEGORY_PILL_SPRING}
-                  className="inline-flex items-center"
-                >
-                  <ChevronDown className="size-3.5 opacity-80" />
-                </motion.span>
-              </motion.button>
-
-              <AnimatePresence>
-                {tableMenuOpen && (
-                  <motion.div
-                    key="table-switcher-popover"
-                    initial={{ opacity: 0, scale: 0.94, y: -6 }}
-                    animate={{ opacity: 1, scale: 1, y: 0 }}
-                    exit={{ opacity: 0, scale: 0.95, y: -4 }}
-                    transition={{ type: 'spring', stiffness: 480, damping: 32 }}
-                    style={{ transformOrigin: 'top right' }}
-                    className="absolute right-0 top-10 z-30 w-44 rounded-xl border border-border bg-card p-2 shadow-lg"
-                  >
-                    <p className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                      Probar otra mesa
-                    </p>
-                    <div className="grid grid-cols-2 gap-1">
-                      {Array.from({ length: tenant.tableCount }, (_, i) => i + 1).map(
-                        (num) => (
-                          <motion.button
-                            key={num}
-                            type="button"
-                            whileTap={{ scale: 0.96 }}
-                            transition={TACTILE_SPRING}
-                            onClick={() => handleSelectTable(num)}
-                            className={cn(
-                              'rounded-lg px-2 py-1.5 text-xs font-semibold text-left cursor-pointer transition-colors',
-                              num === tableNumber
-                                ? 'bg-primary text-primary-foreground'
-                                : 'hover:bg-subtle text-foreground'
-                            )}
-                          >
-                            Mesa {num}
-                          </motion.button>
-                        )
-                      )}
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                <span className="font-editorial text-sm font-semibold tabular-nums text-foreground">
+                  {tableNumber}
+                </span>
+              </span>
             </div>
           </div>
 
-          {/* Info real del local + acceso a Club y Caja */}
-          <div className="mt-3 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
-              {tenant.bakeryPartner && (
-                <span className="truncate">
-                  Pastelería propia{' '}
+          {/* Info real del local + redes */}
+          <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs text-muted-foreground">
+            {tenant.bakeryPartner && (
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <span className="shrink-0">Pastelería propia</span>
+                {tenant.bakeryPartnerUrl ? (
+                  <a
+                    href={tenant.bakeryPartnerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="bakery-instagram-link"
+                    aria-label={`Abrir Instagram de pastelería ${tenant.bakeryPartner}`}
+                    className="inline-flex min-h-8 items-center gap-1 rounded-full border border-border/90 bg-subtle/60 px-2.5 py-1 text-[11px] font-semibold text-foreground hover:border-primary/40 hover:bg-primary-soft hover:text-primary transition-colors"
+                  >
+                    <InstagramIcon className="size-3 shrink-0 text-primary" />
+                    <span>{tenant.bakeryPartner}</span>
+                  </a>
+                ) : (
                   <strong className="text-foreground font-medium">
                     {tenant.bakeryPartner}
                   </strong>
-                </span>
-              )}
-              {tenant.petFriendly && (
-                <span className="inline-flex items-center gap-1 text-primary font-medium">
-                  <PawPrint className="size-3" />
-                  Pet friendly
-                </span>
-              )}
-            </div>
-
-            <Link
-              to={`/${tenant.id}/admin`}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold text-muted-foreground hover:text-primary hover:bg-primary-soft transition-colors shrink-0"
-              title="Abrir panel de caja y salón"
-            >
-              <LayoutDashboard className="size-3.5" />
-              Caja
-            </Link>
+                )}
+              </span>
+            )}
+            {tenant.petFriendly && (
+              <span className="inline-flex items-center gap-1 text-primary font-medium">
+                <PawPrint className="size-3.5 shrink-0" />
+                Pet friendly
+              </span>
+            )}
           </div>
         </motion.header>
 
@@ -957,10 +907,43 @@ export function ClientMenuPage() {
             </Button>
           </section>
 
-          <footer className="pt-2 pb-4 text-center text-xs text-muted-foreground space-y-1">
-            <p>{tenant.hours}</p>
-            <p>
-              {tenant.name} · {tenant.address} · {tenant.instagramHandle}
+          <footer className="pt-3 pb-6 text-center space-y-4">
+            <div className="space-y-1 text-xs text-muted-foreground">
+              <p>{tenant.hours}</p>
+              <p>
+                {tenant.name} · {tenant.address}
+              </p>
+            </div>
+
+            {tenant.instagramUrl && (
+              <div className="flex justify-center">
+                <motion.a
+                  href={tenant.instagramUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="tenant-instagram-link"
+                  aria-label={`Seguinos en Instagram ${tenant.instagramHandle}`}
+                  whileTap={{ scale: 0.96 }}
+                  transition={TACTILE_SPRING}
+                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-border bg-card px-5 py-2.5 text-xs font-semibold text-foreground shadow-2xs hover:border-primary/40 hover:bg-primary-soft hover:text-primary transition-colors"
+                >
+                  <InstagramIcon className="size-4 shrink-0 text-primary" />
+                  <span>Seguinos en {tenant.instagramHandle}</span>
+                  <ArrowUpRight className="size-3.5 shrink-0 opacity-70" />
+                </motion.a>
+              </div>
+            )}
+
+            <p
+              data-testid="exneon-credit"
+              className="pt-3 border-t border-border/50 text-[11px] tracking-wide text-muted-foreground/70"
+            >
+              Hecho con{' '}
+              <Heart
+                className="inline-block size-3 -mt-0.5 fill-secondary/80 text-secondary/80"
+                aria-label="corazón"
+              />
+              , <span className="font-medium text-muted-foreground/90">Exneon</span>
             </p>
           </footer>
         </main>
@@ -1067,6 +1050,8 @@ export function ClientMenuPage() {
       <BillDrawer
         open={billOpen}
         tableNumber={tableNumber}
+        tenantName={tenant.name}
+        orders={activeBillOrders}
         accumulatedTotal={tableState?.currentTotal ?? 0}
         alreadyRequested={tableState?.status === 'requesting_bill'}
         activePaymentMethod={tableState?.paymentMethod}
