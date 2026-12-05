@@ -16,7 +16,26 @@ function getAudioContext(): AudioContext | null {
   return sharedCtx
 }
 
-export function playSoftChime(kind: 'order' | 'waiter' | 'bill' = 'order'): void {
+export function unlockAudioContext(): boolean {
+  try {
+    const ctx = getAudioContext()
+    return Boolean(ctx)
+  } catch {
+    return false
+  }
+}
+
+export function triggerHapticAlert(pattern: number | number[] = [200, 100, 200]): void {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern)
+    }
+  } catch {
+    // Algunos navegadores bloquean vibración sin interacción o en escritorio
+  }
+}
+
+export function playSoftChime(kind: 'order' | 'waiter' | 'bill' | 'ready' = 'order'): void {
   try {
     const ctx = getAudioContext()
     if (!ctx) return
@@ -27,7 +46,9 @@ export function playSoftChime(kind: 'order' | 'waiter' | 'bill' = 'order'): void
         ? [587.33, 440.0] // D5 -> A4 (cuenta)
         : kind === 'waiter'
           ? [659.25, 783.99] // E5 -> G5 (llamado de mozo)
-          : [523.25, 659.25, 783.99] // C5 -> E5 -> G5 (nueva comanda)
+          : kind === 'ready'
+            ? [659.25, 880.0, 1046.5] // E5 -> A5 -> C6 (comanda lista en barra)
+            : [523.25, 659.25, 783.99] // C5 -> E5 -> G5 (nueva comanda)
 
     notes.forEach((freq, idx) => {
       const osc = ctx.createOscillator()

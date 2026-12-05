@@ -8,10 +8,22 @@ const AdminDashboardPage = lazy(() =>
   import('@/pages/AdminDashboardPage').then((m) => ({ default: m.AdminDashboardPage }))
 )
 
+const WaiterDashboardPage = lazy(() =>
+  import('@/pages/WaiterDashboardPage').then((m) => ({ default: m.WaiterDashboardPage }))
+)
+
 function AdminRouteFallback() {
   return (
     <div className="min-h-dvh bg-background text-muted-foreground flex items-center justify-center text-sm font-medium">
       Cargando panel de caja y salón…
+    </div>
+  )
+}
+
+function WaiterRouteFallback() {
+  return (
+    <div className="min-h-dvh bg-background text-muted-foreground flex items-center justify-center text-sm font-medium">
+      Cargando vista de salón para mozos…
     </div>
   )
 }
@@ -30,6 +42,14 @@ export function App() {
             element={
               <Suspense fallback={<AdminRouteFallback />}>
                 <AdminDashboardPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/:tenantId/mozo"
+            element={
+              <Suspense fallback={<WaiterRouteFallback />}>
+                <WaiterDashboardPage />
               </Suspense>
             }
           />

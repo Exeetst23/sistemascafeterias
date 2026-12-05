@@ -14,12 +14,16 @@ import type {
   TenantRuntimeState,
   VerifyAdminPinResult,
   VerifyOtpResult,
+  WaiterAuthResult,
+  WaiterProfile,
+  WaiterSession,
 } from '@/types/domain'
 
 export type SyncMode = 'cloud' | 'local'
 
 export interface SyncFromCloudOptions {
   adminPin?: string | null
+  waiterPin?: string | null
 }
 
 export interface SalonActionResult {
@@ -39,7 +43,7 @@ export interface RealtimeRepository {
   syncFromCloud(
     tenantId: string,
     options?: SyncFromCloudOptions
-  ): Promise<{ state: TenantRuntimeState; connected: boolean }>
+  ): Promise<{ state: TenantRuntimeState; connected: boolean; unauthorized?: boolean }>
   subscribe(
     tenantId: string,
     listener: (state: TenantRuntimeState, alert?: LiveAlert, mode?: SyncMode) => void
@@ -49,6 +53,37 @@ export interface RealtimeRepository {
   verifyAdminPin(tenantId: string, pin: string): Promise<VerifyAdminPinResult>
   getStoredAdminPin(tenantId: string): string | null
   clearAdminPin(tenantId: string): void
+
+  // Gestión de Mozos (Admin) y Operaciones de Salón (Mozo con X-Waiter-Pin)
+  authenticateWaiterPin(tenantId: string, pin: string): Promise<WaiterAuthResult>
+  getStoredWaiterSession(tenantId: string): WaiterSession | null
+  clearWaiterSession(tenantId: string): void
+  listWaiters(
+    tenantId: string
+  ): Promise<{ ok: boolean; waiters: WaiterProfile[]; error?: string }>
+  createWaiter(
+    tenantId: string,
+    payload: { name: string; pin: string }
+  ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }>
+  toggleWaiterActive(
+    tenantId: string,
+    waiterId: string,
+    active: boolean
+  ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }>
+  deleteWaiter(
+    tenantId: string,
+    waiterId: string
+  ): Promise<{ ok: boolean; waiters?: WaiterProfile[]; error?: string }>
+  waiterAckTableAlert(
+    tenantId: string,
+    waiterPin: string,
+    tableNumber: number
+  ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }>
+  waiterDeliverOrder(
+    tenantId: string,
+    waiterPin: string,
+    orderId: string
+  ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }>
 
   // Club 2FA, sesiones y canje de premios
   sendClubOtp(
@@ -102,6 +137,7 @@ export interface RealtimeRepository {
 const STORAGE_PREFIX = 'gastro_saas_v1_'
 const CHANNEL_PREFIX = 'gastro_saas_rt_'
 const ADMIN_PIN_PREFIX = 'admin_pin_'
+const WAITER_SESSION_PREFIX = 'waiter_session_'
 const CLUB_SESSION_PREFIX = 'club_session_'
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const DEFAULT_FETCH_TIMEOUT_MS = 8500
@@ -899,7 +935,7 @@ class CloudRealtimeStore implements RealtimeRepository {
   async syncFromCloud(
     tenantId: string,
     options?: SyncFromCloudOptions
-  ): Promise<{ state: TenantRuntimeState; connected: boolean }> {
+  ): Promise<{ state: TenantRuntimeState; connected: boolean; unauthorized?: boolean }> {
     const resolved = resolveTenant(tenantId).id
     if (typeof fetch === 'undefined') {
       return { state: this.getState(resolved), connected: false }
@@ -914,10 +950,13 @@ class CloudRealtimeStore implements RealtimeRepository {
         options && 'adminPin' in options
           ? options.adminPin ?? null
           : this.getStoredAdminPin(resolved)
+      const waiterPinToUse = options?.waiterPin ?? null
 
       const headers: Record<string, string> = { Accept: 'application/json' }
       if (pinToUse) {
         headers['X-Admin-Pin'] = pinToUse
+      } else if (waiterPinToUse) {
+        headers['X-Waiter-Pin'] = waiterPinToUse
       }
 
       const res = await fetchWithTimeout(`${apiBase(resolved)}/state`, {
@@ -925,6 +964,11 @@ class CloudRealtimeStore implements RealtimeRepository {
         cache: 'no-store',
         headers,
       })
+
+      if (res.status === 401 && waiterPinToUse) {
+        this.clearWaiterSession(resolved)
+        return { state: this.getState(resolved), connected: false, unauthorized: true }
+      }
 
       if (!res.ok || !isJsonResponse(res)) {
         this.syncMode = 'local'
@@ -1368,6 +1412,372 @@ class CloudRealtimeStore implements RealtimeRepository {
       return this.getState(resolved)
     }
     return this.getState(resolved)
+  }
+
+  getStoredWaiterSession(tenantId: string): WaiterSession | null {
+    const resolved = resolveTenant(tenantId).id
+    if (typeof window === 'undefined') return null
+    try {
+      const raw = window.sessionStorage.getItem(`${WAITER_SESSION_PREFIX}${resolved}`)
+      if (!raw) return null
+      const parsed = JSON.parse(raw) as WaiterSession
+      if (
+        parsed &&
+        parsed.waiter &&
+        typeof parsed.waiter.id === 'string' &&
+        typeof parsed.waiter.name === 'string' &&
+        typeof parsed.pin === 'string' &&
+        /^\d{4}$/.test(parsed.pin)
+      ) {
+        return parsed
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  private saveWaiterSession(tenantId: string, session: WaiterSession): void {
+    const resolved = resolveTenant(tenantId).id
+    if (typeof window === 'undefined') return
+    try {
+      window.sessionStorage.setItem(
+        `${WAITER_SESSION_PREFIX}${resolved}`,
+        JSON.stringify(session)
+      )
+    } catch {
+      // Ignorar si sessionStorage no está disponible
+    }
+  }
+
+  clearWaiterSession(tenantId: string): void {
+    const resolved = resolveTenant(tenantId).id
+    if (typeof window === 'undefined') return
+    try {
+      window.sessionStorage.removeItem(`${WAITER_SESSION_PREFIX}${resolved}`)
+    } catch {
+      // Ignorar si sessionStorage no está disponible
+    }
+  }
+
+  async authenticateWaiterPin(tenantId: string, pin: string): Promise<WaiterAuthResult> {
+    const resolved = resolveTenant(tenantId).id
+    const trimmed = pin.trim()
+    if (!/^\d{4}$/.test(trimmed)) {
+      return { ok: false, error: 'Ingresá tu PIN numérico de 4 dígitos.' }
+    }
+
+    if (typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sin conexión con el servidor.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/waiters/auth`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: trimmed }),
+      })
+
+      if (isJsonResponse(res)) {
+        const payload = (await res.json()) as WaiterAuthResult
+        if (res.ok && payload.ok && payload.waiter) {
+          this.syncMode = 'cloud'
+          this.saveWaiterSession(resolved, {
+            waiter: payload.waiter,
+            pin: trimmed,
+          })
+          return { ok: true, waiter: payload.waiter }
+        }
+        return {
+          ok: false,
+          error: payload.error || 'PIN de mozo incorrecto o inactivo.',
+          retryAfterSeconds: payload.retryAfterSeconds,
+          attemptsRemaining: payload.attemptsRemaining,
+        }
+      }
+
+      return {
+        ok: false,
+        error: 'No pudimos validar tu PIN en el servidor. Intentá de nuevo.',
+      }
+    } catch {
+      return {
+        ok: false,
+        error: 'Sin conexión con el servidor. Verificá tu señal e intentá de nuevo.',
+      }
+    }
+  }
+
+  async listWaiters(
+    tenantId: string
+  ): Promise<{ ok: boolean; waiters: WaiterProfile[]; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    const pin = this.getStoredAdminPin(resolved)
+    if (!pin || typeof fetch === 'undefined') {
+      return { ok: false, waiters: [], error: 'PIN de administrador requerido.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/waiters`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+          'X-Admin-Pin': pin,
+        },
+      })
+      if (!isJsonResponse(res)) {
+        return { ok: false, waiters: [], error: 'No se pudo consultar el equipo.' }
+      }
+      const data = (await res.json()) as {
+        ok?: boolean
+        waiters?: WaiterProfile[]
+        error?: string
+      }
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          waiters: [],
+          error: data.error || 'No se pudo cargar la lista de mozos.',
+        }
+      }
+      return { ok: true, waiters: data.waiters ?? [] }
+    } catch {
+      return {
+        ok: false,
+        waiters: [],
+        error: 'Sin conexión con el servidor al cargar mozos.',
+      }
+    }
+  }
+
+  async createWaiter(
+    tenantId: string,
+    payload: { name: string; pin: string }
+  ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    const adminPin = this.getStoredAdminPin(resolved)
+    if (!adminPin || typeof fetch === 'undefined') {
+      return { ok: false, error: 'PIN de administrador requerido.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/waiters`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Pin': adminPin,
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'No pudimos registrar el mozo.' }
+      }
+      const data = (await res.json()) as {
+        ok?: boolean
+        waiter?: WaiterProfile
+        waiters?: WaiterProfile[]
+        error?: string
+      }
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'No se pudo registrar el mozo.' }
+      }
+      return { ok: true, waiter: data.waiter, waiters: data.waiters }
+    } catch {
+      return {
+        ok: false,
+        error: 'Sin conexión con el servidor. Intentá nuevamente.',
+      }
+    }
+  }
+
+  async toggleWaiterActive(
+    tenantId: string,
+    waiterId: string,
+    active: boolean
+  ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    const adminPin = this.getStoredAdminPin(resolved)
+    if (!adminPin || typeof fetch === 'undefined') {
+      return { ok: false, error: 'PIN de administrador requerido.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/waiters/${encodeURIComponent(waiterId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Admin-Pin': adminPin,
+          },
+          body: JSON.stringify({ active }),
+        }
+      )
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'No se pudo actualizar el estado del mozo.' }
+      }
+      const data = (await res.json()) as {
+        ok?: boolean
+        waiter?: WaiterProfile
+        waiters?: WaiterProfile[]
+        error?: string
+      }
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'No se pudo actualizar el mozo.' }
+      }
+      return { ok: true, waiter: data.waiter, waiters: data.waiters }
+    } catch {
+      return { ok: false, error: 'Sin conexión con el servidor.' }
+    }
+  }
+
+  async deleteWaiter(
+    tenantId: string,
+    waiterId: string
+  ): Promise<{ ok: boolean; waiters?: WaiterProfile[]; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    const adminPin = this.getStoredAdminPin(resolved)
+    if (!adminPin || typeof fetch === 'undefined') {
+      return { ok: false, error: 'PIN de administrador requerido.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/waiters/${encodeURIComponent(waiterId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Admin-Pin': adminPin,
+          },
+          body: JSON.stringify({ action: 'delete' }),
+        }
+      )
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'No se pudo revocar el acceso del mozo.' }
+      }
+      const data = (await res.json()) as {
+        ok?: boolean
+        waiters?: WaiterProfile[]
+        error?: string
+      }
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'No se pudo eliminar el mozo.' }
+      }
+      return { ok: true, waiters: data.waiters }
+    } catch {
+      return { ok: false, error: 'Sin conexión con el servidor.' }
+    }
+  }
+
+  async waiterAckTableAlert(
+    tenantId: string,
+    waiterPin: string,
+    tableNumber: number
+  ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    if (typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sin conexión con el servidor.' }
+    }
+
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/alerts/ack`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Waiter-Pin': waiterPin,
+        },
+        body: JSON.stringify({ tableNumber }),
+      })
+
+      if (res.status === 401) {
+        this.clearWaiterSession(resolved)
+        return { ok: false, unauthorized: true, error: 'Tu acceso fue desactivado.' }
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'El servidor no respondió correctamente.' }
+      }
+
+      const payload = (await res.json()) as {
+        ok?: boolean
+        state?: TenantRuntimeState
+        error?: string
+      }
+      if (!res.ok || !payload.ok) {
+        return { ok: false, error: payload.error || 'No se pudo marcar como atendido.' }
+      }
+
+      if (isValidState(payload.state)) {
+        this.applyCloudState(resolved, payload.state, { suppressAlerts: true })
+      }
+      return { ok: true }
+    } catch {
+      return { ok: false, error: 'Sin señal en salón. Intentá nuevamente.' }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
+    }
+  }
+
+  async waiterDeliverOrder(
+    tenantId: string,
+    waiterPin: string,
+    orderId: string
+  ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    if (typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sin conexión con el servidor.' }
+    }
+
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/orders/${encodeURIComponent(orderId)}/status`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Waiter-Pin': waiterPin,
+          },
+          body: JSON.stringify({ status: 'delivered' }),
+        }
+      )
+
+      if (res.status === 401) {
+        this.clearWaiterSession(resolved)
+        return { ok: false, unauthorized: true, error: 'Tu acceso fue desactivado.' }
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'El servidor no respondió correctamente.' }
+      }
+
+      const payload = (await res.json()) as {
+        ok?: boolean
+        state?: TenantRuntimeState
+        error?: string
+      }
+      if (!res.ok || !payload.ok) {
+        return { ok: false, error: payload.error || 'No se pudo marcar como entregado.' }
+      }
+
+      if (isValidState(payload.state)) {
+        this.applyCloudState(resolved, payload.state, { suppressAlerts: true })
+      }
+      return { ok: true }
+    } catch {
+      return { ok: false, error: 'Sin señal en salón. Intentá nuevamente.' }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
+    }
   }
 }
 

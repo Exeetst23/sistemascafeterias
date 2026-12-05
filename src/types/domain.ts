@@ -111,7 +111,7 @@ export interface CartItem {
   notes: string
 }
 
-export type OrderStatus = 'new' | 'preparing' | 'delivered'
+export type OrderStatus = 'new' | 'preparing' | 'ready' | 'delivered'
 
 export interface Order {
   id: string
@@ -123,6 +123,7 @@ export interface Order {
   createdAt: string
   updatedAt: string
   customerName?: string
+  handledByWaiter?: string
   pointsEarned?: number
   isRewardRedemption?: boolean
 }
@@ -208,6 +209,35 @@ export interface VerifyAdminPinResult {
   attemptsRemaining?: number
 }
 
+export interface WaiterSummary {
+  id: string
+  name: string
+}
+
+export interface WaiterProfile {
+  id: string
+  tenantId: string
+  name: string
+  active: boolean
+  createdAt: string
+  deliveredToday: number
+  deliveredTotal: number
+  alertsHandled: number
+}
+
+export interface WaiterSession {
+  waiter: WaiterSummary
+  pin: string
+}
+
+export interface WaiterAuthResult {
+  ok: boolean
+  waiter?: WaiterSummary
+  error?: string
+  retryAfterSeconds?: number
+  attemptsRemaining?: number
+}
+
 export interface LiveAlert {
   id: string
   tenantId: string
@@ -216,6 +246,7 @@ export interface LiveAlert {
   message: string
   createdAt: string
   acknowledged: boolean
+  handledByWaiter?: string
 }
 
 export interface TenantRuntimeState {

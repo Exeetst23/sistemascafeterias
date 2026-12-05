@@ -14,6 +14,7 @@ import {
   Receipt,
   RotateCcw,
   Sparkles,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react'
@@ -23,6 +24,7 @@ import { AdminLockScreen } from '@/components/admin/AdminLockScreen'
 import { AiAnalystPanel } from '@/components/admin/AiAnalystPanel'
 import { ClubCrmPanel } from '@/components/admin/ClubCrmPanel'
 import { TableQRModal } from '@/components/admin/TableQRModal'
+import { WaitersManagerPanel } from '@/components/admin/WaitersManagerPanel'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -33,7 +35,7 @@ import { cn, formatARS, formatClock, formatTimeAgo } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
 import type { LiveAlert, OrderStatus, PaymentMethod, TableStatus } from '@/types/domain'
 
-type AdminTab = 'salon' | 'club' | 'ai'
+type AdminTab = 'salon' | 'waiters' | 'club' | 'ai'
 
 const TABLE_STATUS_META: Record<
   TableStatus,
@@ -73,7 +75,12 @@ const PAYMENT_LABEL: Record<PaymentMethod, string> = {
 
 const ORDER_STATUS_META: Record<
   OrderStatus,
-  { label: string; next?: OrderStatus; nextLabel?: string; variant: 'default' | 'waiter' | 'free' }
+  {
+    label: string
+    next?: OrderStatus
+    nextLabel?: string
+    variant: 'default' | 'waiter' | 'accent' | 'free'
+  }
 > = {
   new: {
     label: 'Nuevo',
@@ -83,9 +90,15 @@ const ORDER_STATUS_META: Record<
   },
   preparing: {
     label: 'En preparación',
+    next: 'ready',
+    nextLabel: 'Listo en barra',
+    variant: 'waiter',
+  },
+  ready: {
+    label: 'Listo en barra',
     next: 'delivered',
     nextLabel: 'Marcar entregado',
-    variant: 'waiter',
+    variant: 'accent',
   },
   delivered: {
     label: 'Entregado',
@@ -96,7 +109,8 @@ const ORDER_STATUS_META: Record<
 const ORDER_STATUS_PRIORITY: Record<OrderStatus, number> = {
   new: 0,
   preparing: 1,
-  delivered: 2,
+  ready: 2,
+  delivered: 3,
 }
 
 const TAB_SPRING = { type: 'spring' as const, stiffness: 460, damping: 34 }
@@ -500,6 +514,33 @@ export function AdminDashboardPage() {
             <button
               type="button"
               role="tab"
+              data-testid="admin-tab-waiters"
+              aria-selected={activeTab === 'waiters'}
+              onClick={() => setActiveTab('waiters')}
+              className={cn(
+                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                activeTab === 'waiters'
+                  ? 'border-transparent text-primary-foreground'
+                  : 'border-border bg-card text-foreground hover:bg-subtle'
+              )}
+            >
+              {activeTab === 'waiters' && (
+                <motion.div
+                  layoutId="adminActiveTab"
+                  transition={TAB_SPRING}
+                  className="absolute -inset-px rounded-xl bg-primary shadow-xs"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-2">
+                <Users className="size-4" />
+                Equipo / Mozos
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
               aria-selected={activeTab === 'club'}
               onClick={() => setActiveTab('club')}
               className={cn(
@@ -860,7 +901,7 @@ export function AdminDashboardPage() {
                       Comandas en Tiempo Real
                     </h2>
                     <p className="text-xs text-muted-foreground">
-                      Flujo de barra y cocina: Nuevo → En preparación → Entregado.
+                      Flujo de barra y cocina: Nuevo → En preparación → Listo en barra → Entregado.
                     </p>
                   </div>
 
@@ -968,6 +1009,8 @@ export function AdminDashboardPage() {
                                         'border-primary/45 bg-primary-soft/35',
                                       order.status === 'preparing' &&
                                         'border-status-waiter/45 bg-waiter-soft/20',
+                                      order.status === 'ready' &&
+                                        'border-accent bg-accent-soft/45 shadow-xs',
                                       order.status === 'delivered' &&
                                         'border-border/80 bg-subtle/35',
                                     ]
@@ -1073,7 +1116,12 @@ export function AdminDashboardPage() {
                                   <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
                                     <Button
                                       size="sm"
-                                      variant={order.status === 'new' ? 'default' : 'secondary'}
+                                      data-testid={`order-next-status-${order.id}`}
+                                      variant={
+                                        order.status === 'new' || order.status === 'ready'
+                                          ? 'default'
+                                          : 'secondary'
+                                      }
                                       onClick={() =>
                                         realtimeStore.updateOrderStatus(
                                           tenant.id,
@@ -1087,13 +1135,16 @@ export function AdminDashboardPage() {
                                   </motion.div>
                                 ) : (
                                   <motion.span
+                                    data-testid={`order-delivered-meta-${order.id}`}
                                     initial={{ opacity: 0.5, scale: 0.88 }}
                                     animate={{ opacity: 1, scale: 1 }}
                                     transition={TAP_SPRING}
                                     className="inline-flex items-center gap-1 text-xs font-semibold text-status-free"
                                   >
                                     <CheckCircle2 className="size-4" />
-                                    Servido en mesa
+                                    {order.handledByWaiter
+                                      ? `Entregado · ${order.handledByWaiter}`
+                                      : 'Servido en mesa'}
                                   </motion.span>
                                 )}
                               </div>
@@ -1105,6 +1156,18 @@ export function AdminDashboardPage() {
                   </div>
                 </LayoutGroup>
               </section>
+            </motion.div>
+          )}
+
+          {activeTab === 'waiters' && (
+            <motion.div
+              key="tab-waiters"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            >
+              <WaitersManagerPanel tenant={tenant} />
             </motion.div>
           )}
 

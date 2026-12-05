@@ -24,6 +24,7 @@ interface CartDrawerProps {
 const STATUS_LABEL: Record<Order['status'], string> = {
   new: 'Recibido en barra',
   preparing: 'En preparación',
+  ready: 'Listo en barra',
   delivered: 'Entregado',
 }
 
@@ -280,9 +281,11 @@ export function CartDrawer({
                           variant={
                             ord.status === 'delivered'
                               ? 'free'
-                              : ord.status === 'preparing'
-                                ? 'waiter'
-                                : 'default'
+                              : ord.status === 'ready'
+                                ? 'accent'
+                                : ord.status === 'preparing'
+                                  ? 'waiter'
+                                  : 'default'
                           }
                         >
                           {STATUS_LABEL[ord.status]}

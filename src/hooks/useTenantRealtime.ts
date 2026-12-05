@@ -6,8 +6,10 @@ import type { LiveAlert, TenantConfig, TenantRuntimeState } from '@/types/domain
 
 export interface UseTenantRealtimeOptions {
   onIncomingAlert?: (alert: LiveAlert) => void
+  onUnauthorized?: () => void
   pollIntervalMs?: number
   adminPin?: string | null
+  waiterPin?: string | null
   enabled?: boolean
 }
 
@@ -30,9 +32,13 @@ export function useTenantRealtime(
   )
   const alertCbRef = useRef(options?.onIncomingAlert)
   alertCbRef.current = options?.onIncomingAlert
+  const unauthorizedCbRef = useRef(options?.onUnauthorized)
+  unauthorizedCbRef.current = options?.onUnauthorized
   const pollIntervalMs = options?.pollIntervalMs ?? 8000
   const hasAdminPinOption = options !== undefined && 'adminPin' in options
   const adminPin = options?.adminPin
+  const hasWaiterPinOption = options !== undefined && 'waiterPin' in options
+  const waiterPin = options?.waiterPin
   const enabled = options?.enabled !== false
 
   const inFlightRef = useRef(false)
@@ -75,9 +81,17 @@ export function useTenantRealtime(
       try {
         const res = await realtimeStore.syncFromCloud(
           tenant.id,
-          hasAdminPinOption ? { adminPin: adminPin ?? null } : undefined
+          hasAdminPinOption || hasWaiterPinOption
+            ? {
+                ...(hasAdminPinOption ? { adminPin: adminPin ?? null } : {}),
+                ...(hasWaiterPinOption ? { waiterPin: waiterPin ?? null } : {}),
+              }
+            : undefined
         )
         if (!active) return
+        if (res.unauthorized && unauthorizedCbRef.current) {
+          unauthorizedCbRef.current()
+        }
         setSyncMode(res.connected ? 'cloud' : 'local')
       } finally {
         inFlightRef.current = false
@@ -113,7 +127,15 @@ export function useTenantRealtime(
       window.removeEventListener('focus', handleFocus)
       unsubscribe()
     }
-  }, [tenant.id, pollIntervalMs, hasAdminPinOption, adminPin, enabled])
+  }, [
+    tenant.id,
+    pollIntervalMs,
+    hasAdminPinOption,
+    adminPin,
+    hasWaiterPinOption,
+    waiterPin,
+    enabled,
+  ])
 
   return { tenant, state, syncMode }
 }
