@@ -1,22 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowLeft, Delete, Loader2, Lock, ShieldAlert } from 'lucide-react'
+import {
+  ArrowLeft,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  Lock,
+  ShieldAlert,
+} from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { TenantLogo } from '@/components/TenantLogo'
+import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
 import type { TenantConfig } from '@/types/domain'
 
 interface AdminLockScreenProps {
   tenant: TenantConfig
-  onUnlocked: (pin: string) => void
+  onUnlocked: (token: string) => void
 }
 
-const PIN_LENGTH = 4
-const KEYPAD_DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'] as const
-
-const DOT_SPRING = { type: 'spring' as const, stiffness: 560, damping: 24 }
-const TAP_SPRING = { type: 'spring' as const, stiffness: 520, damping: 28, mass: 0.65 }
+const MIN_PASSWORD_LENGTH = 6
 
 function formatLockCountdown(seconds: number): string {
   const mins = Math.floor(seconds / 60)
@@ -26,43 +31,39 @@ function formatLockCountdown(seconds: number): string {
 
 export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
   const prefersReducedMotion = useReducedMotion()
-  const [pin, setPin] = useState('')
-  const [isVerifying, setIsVerifying] = useState(false)
+  const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [isSubmitting, setIsSubmitting] = useState(false)
   const [isShaking, setIsShaking] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [attemptsRemaining, setAttemptsRemaining] = useState<number | null>(null)
   const [lockoutSeconds, setLockoutSeconds] = useState(0)
-  const [pressedKey, setPressedKey] = useState<string | null>(null)
 
-  const pinRef = useRef('')
-  const verifyingRef = useRef(false)
-  const resetTimerRef = useRef<number | null>(null)
-  const keyFlashTimerRef = useRef<number | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const shakeTimerRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (resetTimerRef.current !== null) {
-        window.clearTimeout(resetTimerRef.current)
-      }
-      if (keyFlashTimerRef.current !== null) {
-        window.clearTimeout(keyFlashTimerRef.current)
+      if (shakeTimerRef.current !== null) {
+        window.clearTimeout(shakeTimerRef.current)
       }
     }
   }, [])
 
   useEffect(() => {
-    if (resetTimerRef.current !== null) {
-      window.clearTimeout(resetTimerRef.current)
-      resetTimerRef.current = null
+    if (shakeTimerRef.current !== null) {
+      window.clearTimeout(shakeTimerRef.current)
+      shakeTimerRef.current = null
     }
-    pinRef.current = ''
-    verifyingRef.current = false
-    setPin('')
-    setIsVerifying(false)
+    setPassword('')
+    setShowPassword(false)
+    setIsSubmitting(false)
     setIsShaking(false)
     setErrorMessage(null)
+    setAttemptsRemaining(null)
     setLockoutSeconds(0)
   }, [tenant.id])
 
@@ -72,6 +73,7 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
       setLockoutSeconds((sec) => {
         if (sec <= 1) {
           setErrorMessage(null)
+          setAttemptsRemaining(null)
           return 0
         }
         return sec - 1
@@ -81,139 +83,62 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
   }, [lockoutSeconds])
 
   const isLockedOut = lockoutSeconds > 0
+  const trimmedPassword = password.trim()
+  const canSubmit =
+    trimmedPassword.length >= MIN_PASSWORD_LENGTH && !isSubmitting && !isLockedOut
 
-  const triggerErrorReset = useCallback(
-    (message: string, retryAfterSeconds?: number) => {
-      setErrorMessage(message)
-      setIsShaking(true)
-      if (retryAfterSeconds && retryAfterSeconds > 0) {
-        setLockoutSeconds(retryAfterSeconds)
-      }
-
-      if (resetTimerRef.current !== null) {
-        window.clearTimeout(resetTimerRef.current)
-      }
-
-      resetTimerRef.current = window.setTimeout(() => {
-        if (!mountedRef.current) return
-        pinRef.current = ''
-        verifyingRef.current = false
-        setPin('')
-        setIsShaking(false)
-        setIsVerifying(false)
-        resetTimerRef.current = null
-      }, 450)
-    },
-    []
-  )
-
-  const submitPin = useCallback(
-    async (candidate: string) => {
-      if (verifyingRef.current || lockoutSeconds > 0) return
-      verifyingRef.current = true
-      setIsVerifying(true)
-      setErrorMessage(null)
-
-      try {
-        const result = await realtimeStore.verifyAdminPin(tenant.id, candidate)
-        if (!mountedRef.current) return
-
-        if (result.ok) {
-          onUnlocked(candidate)
-          return
-        }
-
-        triggerErrorReset(
-          result.error || 'PIN incorrecto. Probá de nuevo.',
-          result.retryAfterSeconds
-        )
-      } catch {
-        if (!mountedRef.current) return
-        triggerErrorReset('Sin conexión con el servidor. Verificá tu señal e intentá de nuevo.')
-      }
-    },
-    [tenant.id, onUnlocked, triggerErrorReset, lockoutSeconds]
-  )
-
-  const appendDigit = useCallback(
-    (digit: string) => {
-      if (verifyingRef.current || lockoutSeconds > 0) return
-      if (pinRef.current.length >= PIN_LENGTH) return
-
-      setErrorMessage(null)
-      const next = `${pinRef.current}${digit}`.slice(0, PIN_LENGTH)
-      pinRef.current = next
-      setPin(next)
-
-      if (next.length === PIN_LENGTH) {
-        void submitPin(next)
-      }
-    },
-    [submitPin, lockoutSeconds]
-  )
-
-  const handleBackspace = useCallback(() => {
-    if (verifyingRef.current || lockoutSeconds > 0) return
-    if (pinRef.current.length === 0) return
-    const next = pinRef.current.slice(0, -1)
-    pinRef.current = next
-    setPin(next)
-    setErrorMessage(null)
-  }, [lockoutSeconds])
-
-  const handleClear = useCallback(() => {
-    if (verifyingRef.current || lockoutSeconds > 0) return
-    pinRef.current = ''
-    setPin('')
-    setErrorMessage(null)
-  }, [lockoutSeconds])
-
-  const flashKey = useCallback((key: string) => {
-    setPressedKey(key)
-    if (keyFlashTimerRef.current !== null) {
-      window.clearTimeout(keyFlashTimerRef.current)
+  const triggerShake = useCallback(() => {
+    setIsShaking(true)
+    if (shakeTimerRef.current !== null) {
+      window.clearTimeout(shakeTimerRef.current)
     }
-    keyFlashTimerRef.current = window.setTimeout(() => {
-      setPressedKey(null)
-      keyFlashTimerRef.current = null
-    }, 120)
+    shakeTimerRef.current = window.setTimeout(() => {
+      if (!mountedRef.current) return
+      setIsShaking(false)
+      shakeTimerRef.current = null
+    }, 420)
   }, [])
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return
-      const target = event.target as HTMLElement | null
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!canSubmit) return
+
+    setIsSubmitting(true)
+    setErrorMessage(null)
+
+    try {
+      const result = await realtimeStore.loginAdmin(tenant.id, trimmedPassword)
+      if (!mountedRef.current) return
+
+      if (result.ok && result.token) {
+        setPassword('')
+        onUnlocked(result.token)
         return
       }
 
-      if (/^[0-9]$/.test(event.key)) {
-        event.preventDefault()
-        flashKey(event.key)
-        appendDigit(event.key)
-      } else if (event.key === 'Backspace') {
-        event.preventDefault()
-        flashKey('backspace')
-        handleBackspace()
-      } else if (event.key === 'Escape') {
-        event.preventDefault()
-        flashKey('clear')
-        handleClear()
+      if (result.retryAfterSeconds && result.retryAfterSeconds > 0) {
+        setLockoutSeconds(result.retryAfterSeconds)
+        setAttemptsRemaining(0)
+      } else if (typeof result.attemptsRemaining === 'number') {
+        setAttemptsRemaining(result.attemptsRemaining)
+      } else {
+        setAttemptsRemaining(null)
+      }
+
+      setErrorMessage(result.error || 'Contraseña incorrecta. Probá de nuevo.')
+      setPassword('')
+      triggerShake()
+      inputRef.current?.focus()
+    } catch {
+      if (!mountedRef.current) return
+      setErrorMessage('Sin conexión con el servidor. Verificá tu señal e intentá de nuevo.')
+      triggerShake()
+    } finally {
+      if (mountedRef.current) {
+        setIsSubmitting(false)
       }
     }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [appendDigit, flashKey, handleBackspace, handleClear])
-
-  const inputDisabled = isVerifying || isLockedOut
-  const keyBaseClass =
-    'h-14 rounded-2xl border border-border bg-background/85 text-foreground transition-[background-color,border-color,color,box-shadow] duration-150 cursor-pointer select-none flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-45 disabled:pointer-events-none'
+  }
 
   return (
     <div
@@ -224,9 +149,8 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
         initial={prefersReducedMotion ? false : { opacity: 0, y: 12, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-        className="w-full max-w-[392px] rounded-2xl border border-border bg-card/95 backdrop-blur-xs shadow-sm px-6 py-7 sm:px-8 sm:py-8 space-y-6"
+        className="w-full max-w-[408px] rounded-2xl border border-border bg-card/95 backdrop-blur-xs shadow-sm px-6 py-7 sm:px-8 sm:py-8 space-y-6"
       >
-        {/* Cabecera editorial de marca */}
         <header className="flex flex-col items-center text-center space-y-3">
           <div className="relative">
             <TenantLogo tenant={tenant} size="lg" className="shadow-xs" />
@@ -243,206 +167,141 @@ export function AdminLockScreen({ tenant, onUnlocked }: AdminLockScreenProps) {
               {tenant.name}
             </h1>
             <p className="text-sm text-muted-foreground leading-snug">
-              Panel de Caja y Salón · Ingresá el PIN de 4 dígitos
+              Panel de Gestión · Ingresá tu contraseña
             </p>
           </div>
         </header>
 
-        {/* Indicadores de PIN con animación spring y shake al fallar */}
-        <div className="space-y-2.5">
-          <motion.div
-            data-testid="pin-dots"
-            role="status"
-            aria-live="polite"
-            aria-label={`${pin.length} de ${PIN_LENGTH} dígitos ingresados`}
-            animate={
-              isShaking && !prefersReducedMotion
-                ? { x: [0, -10, 10, -8, 8, -4, 4, 0] }
-                : { x: 0 }
-            }
-            transition={{ duration: 0.4, ease: 'easeInOut' }}
-            className="flex items-center justify-center gap-4 py-2"
-          >
-            {Array.from({ length: PIN_LENGTH }, (_, idx) => {
-              const filled = idx < pin.length
-              return (
-                <div
-                  key={idx}
-                  className={cn(
-                    'relative size-11 rounded-2xl border flex items-center justify-center transition-colors duration-150',
-                    isShaking || isLockedOut
-                      ? 'border-status-bill bg-bill-soft/75'
-                      : filled
-                        ? 'border-primary/55 bg-primary-soft/70'
-                        : 'border-border bg-subtle/45'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'size-2 rounded-full bg-border transition-opacity duration-150',
-                      filled ? 'opacity-0' : 'opacity-100'
-                    )}
-                    aria-hidden="true"
-                  />
-                  <AnimatePresence initial={false}>
-                    {filled && (
-                      <motion.span
-                        key={`dot-filled-${idx}`}
-                        initial={prefersReducedMotion ? false : { scale: 0, opacity: 0 }}
-                        animate={{ scale: 1, opacity: 1 }}
-                        exit={prefersReducedMotion ? { opacity: 0 } : { scale: 0, opacity: 0 }}
-                        transition={DOT_SPRING}
-                        className={cn(
-                          'absolute size-3.5 rounded-full',
-                          isShaking ? 'bg-status-bill' : 'bg-primary'
-                        )}
-                      />
-                    )}
-                  </AnimatePresence>
-                </div>
-              )
-            })}
-          </motion.div>
-
-          {/* Slot fijo de estado / bloqueo / error */}
-          <div className="min-h-8 flex items-center justify-center text-center">
-            <AnimatePresence mode="wait" initial={false}>
-              {isLockedOut ? (
-                <motion.p
-                  key="pin-locked"
-                  data-testid="pin-lockout-alert"
-                  role="alert"
-                  initial={{ opacity: 0, y: -4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -4 }}
-                  transition={{ duration: 0.16 }}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-status-bill"
-                >
-                  <ShieldAlert className="size-4 shrink-0" />
-                  <span>
-                    Acceso bloqueado por seguridad · Reintentá en {formatLockCountdown(lockoutSeconds)}
-                  </span>
-                </motion.p>
-              ) : errorMessage ? (
-                <motion.p
-                  key="pin-error"
-                  data-testid="pin-error"
-                  role="alert"
-                  initial={{ opacity: 0, y: -4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -4 }}
-                  transition={{ duration: 0.16 }}
-                  className="text-xs font-semibold text-status-bill"
-                >
-                  {errorMessage}
-                </motion.p>
-              ) : isVerifying ? (
-                <motion.p
-                  key="pin-verifying"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.14 }}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground"
-                >
-                  <Loader2 className="size-3.5 animate-spin text-primary" />
-                  Verificando acceso…
-                </motion.p>
-              ) : (
-                <motion.p
-                  key="pin-hint"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.14 }}
-                  className="text-xs text-muted-foreground/80"
-                >
-                  Podés tocar el teclado o escribir con tu teclado físico
-                </motion.p>
-              )}
-            </AnimatePresence>
-          </div>
-        </div>
-
-        {/* Teclado numérico táctil 3x4 */}
-        <div
-          className="grid grid-cols-3 gap-2.5"
-          role="group"
-          aria-label="Teclado numérico para ingresar PIN"
+        <motion.form
+          onSubmit={(e) => void handleSubmit(e)}
+          animate={
+            isShaking && !prefersReducedMotion
+              ? { x: [0, -9, 9, -7, 7, -3, 3, 0] }
+              : { x: 0 }
+          }
+          transition={{ duration: 0.38, ease: 'easeInOut' }}
+          className="space-y-4"
+          noValidate
         >
-          {KEYPAD_DIGITS.map((digit) => (
-            <motion.button
-              key={digit}
-              type="button"
-              data-testid={`pin-key-${digit}`}
-              disabled={inputDisabled}
-              whileTap={inputDisabled ? undefined : { scale: 0.94 }}
-              transition={TAP_SPRING}
-              onClick={() => appendDigit(digit)}
-              className={cn(
-                keyBaseClass,
-                'text-xl font-semibold tabular-nums hover:bg-subtle hover:border-secondary/45 active:bg-primary-soft',
-                pressedKey === digit && 'bg-primary-soft border-primary/50 scale-[0.96]'
-              )}
+          <div className="space-y-1.5">
+            <label
+              htmlFor="admin-password-input"
+              className="text-xs font-semibold text-foreground flex items-center gap-1.5"
             >
-              {digit}
-            </motion.button>
-          ))}
+              <KeyRound className="size-3.5 text-secondary" />
+              Contraseña de gestión
+            </label>
 
-          <motion.button
-            type="button"
-            data-testid="pin-key-clear"
-            disabled={inputDisabled || pin.length === 0}
-            whileTap={inputDisabled || pin.length === 0 ? undefined : { scale: 0.94 }}
-            transition={TAP_SPRING}
-            onClick={handleClear}
-            className={cn(
-              keyBaseClass,
-              'text-xs font-semibold text-muted-foreground hover:text-foreground hover:bg-subtle hover:border-secondary/40',
-              pressedKey === 'clear' && 'bg-subtle border-secondary/50 scale-[0.96]'
-            )}
+            <div className="relative">
+              <input
+                ref={inputRef}
+                id="admin-password-input"
+                name="password"
+                type={showPassword ? 'text' : 'password'}
+                data-testid="admin-password-input"
+                autoComplete="current-password"
+                autoFocus
+                disabled={isSubmitting || isLockedOut}
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value)
+                  if (errorMessage) setErrorMessage(null)
+                }}
+                placeholder="••••••••"
+                aria-invalid={Boolean(errorMessage || isLockedOut)}
+                className={cn(
+                  'flex h-12 w-full rounded-xl border bg-background/85 pl-3.5 pr-12 text-sm text-foreground placeholder:text-muted-foreground/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-card disabled:cursor-not-allowed disabled:opacity-50',
+                  errorMessage || isLockedOut
+                    ? 'border-status-bill focus-visible:ring-status-bill'
+                    : 'border-border'
+                )}
+              />
+
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                disabled={isSubmitting || isLockedOut}
+                aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                className="absolute right-1 top-1/2 -translate-y-1/2 size-10 rounded-lg text-muted-foreground hover:text-foreground hover:bg-subtle/75 flex items-center justify-center transition-colors cursor-pointer disabled:opacity-45 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {showPassword ? (
+                  <EyeOff className="size-4" aria-hidden="true" />
+                ) : (
+                  <Eye className="size-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+
+            <p className="text-[11px] text-muted-foreground">
+              Mínimo {MIN_PASSWORD_LENGTH} caracteres · Sesión encriptada por 12 horas
+            </p>
+          </div>
+
+          <AnimatePresence mode="wait" initial={false}>
+            {isLockedOut ? (
+              <motion.div
+                key="admin-locked"
+                data-testid="admin-lockout-alert"
+                role="alert"
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16 }}
+                className="rounded-xl border border-status-bill/45 bg-bill-soft px-3.5 py-3 text-xs font-semibold text-status-bill flex items-start gap-2.5"
+              >
+                <ShieldAlert className="size-4 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p>Acceso bloqueado temporalmente por seguridad.</p>
+                  <p className="font-medium tabular-nums">
+                    Volvé a intentarlo en {formatLockCountdown(lockoutSeconds)}.
+                  </p>
+                </div>
+              </motion.div>
+            ) : errorMessage ? (
+              <motion.div
+                key="admin-error"
+                data-testid="admin-login-error"
+                role="alert"
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16 }}
+                className="rounded-xl border border-status-bill/40 bg-bill-soft px-3.5 py-2.5 text-xs text-status-bill space-y-1"
+              >
+                <p className="font-semibold">{errorMessage}</p>
+                {attemptsRemaining !== null && attemptsRemaining > 0 && (
+                  <p className="font-medium text-status-bill/90">
+                    Te {attemptsRemaining === 1 ? 'queda 1 intento' : `quedan ${attemptsRemaining} intentos`} antes del bloqueo de 15 minutos.
+                  </p>
+                )}
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+
+          <Button
+            type="submit"
+            size="lg"
+            data-testid="admin-login-submit"
+            disabled={!canSubmit}
+            className="w-full"
           >
-            Borrar
-          </motion.button>
-
-          <motion.button
-            type="button"
-            data-testid="pin-key-0"
-            disabled={inputDisabled}
-            whileTap={inputDisabled ? undefined : { scale: 0.94 }}
-            transition={TAP_SPRING}
-            onClick={() => appendDigit('0')}
-            className={cn(
-              keyBaseClass,
-              'text-xl font-semibold tabular-nums hover:bg-subtle hover:border-secondary/45 active:bg-primary-soft',
-              pressedKey === '0' && 'bg-primary-soft border-primary/50 scale-[0.96]'
+            {isSubmitting ? (
+              <>
+                <Loader2 className="size-4 animate-spin" />
+                Verificando acceso…
+              </>
+            ) : (
+              <>
+                <Lock className="size-4" />
+                Ingresar a Gestión
+              </>
             )}
-          >
-            0
-          </motion.button>
+          </Button>
+        </motion.form>
 
-          <motion.button
-            type="button"
-            data-testid="pin-key-backspace"
-            aria-label="Borrar último dígito (⌫)"
-            disabled={inputDisabled || pin.length === 0}
-            whileTap={inputDisabled || pin.length === 0 ? undefined : { scale: 0.94 }}
-            transition={TAP_SPRING}
-            onClick={handleBackspace}
-            className={cn(
-              keyBaseClass,
-              'text-muted-foreground hover:text-foreground hover:bg-subtle hover:border-secondary/40',
-              pressedKey === 'backspace' && 'bg-subtle border-secondary/50 scale-[0.96]'
-            )}
-          >
-            <Delete className="size-5" aria-hidden="true" />
-          </motion.button>
-        </div>
-
-        {/* Retorno a la carta */}
         <div className="border-t border-border/80 pt-4 text-center">
           <Link
-            to={`/${tenant.id}?mesa=4`}
+            to={`/${tenant.id}`}
             className="inline-flex min-h-11 items-center justify-center gap-1.5 px-3 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" />

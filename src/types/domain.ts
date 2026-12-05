@@ -29,6 +29,50 @@ export interface MenuItem {
   prepMinutes: number
   customizationGroups?: CustomizationGroup[]
   tags: string[]
+  inStock?: boolean
+  sortOrder?: number
+}
+
+export interface TenantLocation {
+  lat: number
+  lng: number
+  radiusMeters: number
+}
+
+export interface GeoCoords {
+  lat: number
+  lng: number
+  accuracy?: number
+}
+
+export interface TenantPublicSettings {
+  requireGeofence: boolean
+  location: TenantLocation
+  updatedAt?: string
+}
+
+export interface MenuItemUpsertPayload {
+  name: string
+  category: MenuCategoryId
+  description: string
+  price: number
+  image: string
+  inStock?: boolean
+  sortOrder?: number
+  customizationGroups?: CustomizationGroup[]
+  badges?: ItemBadge[]
+  tags?: string[]
+  prepMinutes?: number
+  popularScore?: number
+}
+
+export interface MenuMutationResult {
+  ok: boolean
+  item?: MenuItem
+  deletedId?: string
+  menu?: MenuItem[]
+  state?: TenantRuntimeState
+  error?: string
 }
 
 export interface TenantThemeTokens {
@@ -85,6 +129,7 @@ export interface TenantConfig {
   logoUrl: string
   heroImageUrl: string
   tableCount: number
+  location: TenantLocation
   theme: TenantThemeTokens
   categories: { id: MenuCategoryId; label: string }[]
   menu: MenuItem[]
@@ -124,6 +169,8 @@ export interface Order {
   updatedAt: string
   customerName?: string
   handledByWaiter?: string
+  paymentMethod?: PaymentMethod
+  isClosed?: boolean
   pointsEarned?: number
   isRewardRedemption?: boolean
 }
@@ -190,6 +237,9 @@ export interface RedeemRewardResult {
   member?: ClubMember
   state?: TenantRuntimeState
   duplicate?: boolean
+  code?: 'OUT_OF_GEOFENCE'
+  distanceMeters?: number
+  radiusMeters?: number
   error?: string
 }
 
@@ -199,15 +249,24 @@ export interface OrderSubmitResult {
   pointsEarned?: number
   member?: ClubMember
   duplicate?: boolean
+  code?: 'OUT_OF_GEOFENCE' | 'OUT_OF_STOCK'
+  distanceMeters?: number
+  radiusMeters?: number
+  outOfStockItemIds?: string[]
   error?: string
 }
 
-export interface VerifyAdminPinResult {
+export interface AdminLoginResult {
   ok: boolean
+  token?: string
+  expiresAt?: string
+  role?: 'admin'
   error?: string
   retryAfterSeconds?: number
   attemptsRemaining?: number
 }
+
+export type VerifyAdminPinResult = AdminLoginResult
 
 export interface WaiterSummary {
   id: string
@@ -227,12 +286,15 @@ export interface WaiterProfile {
 
 export interface WaiterSession {
   waiter: WaiterSummary
-  pin: string
+  token: string
+  expiresAt?: string
 }
 
 export interface WaiterAuthResult {
   ok: boolean
   waiter?: WaiterSummary
+  token?: string
+  expiresAt?: string
   error?: string
   retryAfterSeconds?: number
   attemptsRemaining?: number
@@ -255,6 +317,8 @@ export interface TenantRuntimeState {
   orders: Order[]
   clubMembers: ClubMember[]
   alerts: LiveAlert[]
+  menu: MenuItem[]
+  settings: TenantPublicSettings
   updatedAt: string
 }
 

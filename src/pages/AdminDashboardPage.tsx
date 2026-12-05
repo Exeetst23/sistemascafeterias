@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
+  BarChart3,
   BellRing,
   Check,
   CheckCircle2,
@@ -8,13 +9,18 @@ import {
   Clock,
   ExternalLink,
   Gift,
+  KeyRound,
   LayoutGrid,
+  Loader2,
   Lock,
+  MapPin,
+  MapPinOff,
   QrCode,
   Receipt,
   RotateCcw,
   Sparkles,
   Users,
+  UtensilsCrossed,
   Volume2,
   VolumeX,
 } from 'lucide-react'
@@ -22,7 +28,10 @@ import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/r
 import { TenantLogo } from '@/components/TenantLogo'
 import { AdminLockScreen } from '@/components/admin/AdminLockScreen'
 import { AiAnalystPanel } from '@/components/admin/AiAnalystPanel'
+import { ChangePasswordModal } from '@/components/admin/ChangePasswordModal'
 import { ClubCrmPanel } from '@/components/admin/ClubCrmPanel'
+import { MenuManagerPanel } from '@/components/admin/MenuManagerPanel'
+import { ShiftClosePanel } from '@/components/admin/ShiftClosePanel'
 import { TableQRModal } from '@/components/admin/TableQRModal'
 import { WaitersManagerPanel } from '@/components/admin/WaitersManagerPanel'
 import { Badge } from '@/components/ui/badge'
@@ -33,9 +42,15 @@ import { useTenantRealtime } from '@/hooks/useTenantRealtime'
 import { playSoftChime } from '@/lib/sound'
 import { cn, formatARS, formatClock, formatTimeAgo } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
-import type { LiveAlert, OrderStatus, PaymentMethod, TableStatus } from '@/types/domain'
+import type {
+  LiveAlert,
+  OrderStatus,
+  PaymentMethod,
+  TableStatus,
+  WaiterProfile,
+} from '@/types/domain'
 
-type AdminTab = 'salon' | 'waiters' | 'club' | 'ai'
+type AdminTab = 'salon' | 'menu' | 'shift' | 'waiters' | 'club' | 'ai'
 
 const TABLE_STATUS_META: Record<
   TableStatus,
@@ -117,14 +132,21 @@ const TAB_SPRING = { type: 'spring' as const, stiffness: 460, damping: 34 }
 const LAYOUT_SPRING = { type: 'spring' as const, stiffness: 420, damping: 34 }
 const TAP_SPRING = { type: 'spring' as const, stiffness: 520, damping: 30 }
 
+function toLocalDateKey(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
 export function AdminDashboardPage() {
   const { tenantId } = useParams()
   const resolvedTenant = resolveTenant(tenantId)
   const prefersReducedMotion = useReducedMotion()
-  const [pinSession, setPinSession] = useState<{ tenantId: string; pin: string | null }>(
+  const [tokenSession, setTokenSession] = useState<{ tenantId: string; token: string | null }>(
     () => ({
       tenantId: resolvedTenant.id,
-      pin: realtimeStore.getStoredAdminPin(resolvedTenant.id),
+      token: realtimeStore.getStoredAdminToken(resolvedTenant.id),
     })
   )
   const [soundEnabled, setSoundEnabled] = useState(true)
@@ -133,38 +155,74 @@ export function AdminDashboardPage() {
   const [activeTab, setActiveTab] = useState<AdminTab>('salon')
   const [qrTableNumber, setQrTableNumber] = useState<number | null>(null)
   const [orderFilter, setOrderFilter] = useState<'active' | 'all'>('all')
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false)
+  const [togglingGeofence, setTogglingGeofence] = useState(false)
+  const [waiters, setWaiters] = useState<WaiterProfile[]>([])
 
-  const adminPin =
-    pinSession.tenantId === resolvedTenant.id
-      ? pinSession.pin
-      : realtimeStore.getStoredAdminPin(resolvedTenant.id)
+  const adminToken =
+    tokenSession.tenantId === resolvedTenant.id
+      ? tokenSession.token
+      : realtimeStore.getStoredAdminToken(resolvedTenant.id)
 
   useEffect(() => {
-    setPinSession({
+    setTokenSession({
       tenantId: resolvedTenant.id,
-      pin: realtimeStore.getStoredAdminPin(resolvedTenant.id),
+      token: realtimeStore.getStoredAdminToken(resolvedTenant.id),
     })
     setLiveBanner(null)
     setQrTableNumber(null)
+    setChangePasswordOpen(false)
+    setWaiters([])
+  }, [resolvedTenant.id])
+
+  const handleUnauthorized = useCallback(() => {
+    realtimeStore.clearAdminToken(resolvedTenant.id)
+    setTokenSession({ tenantId: resolvedTenant.id, token: null })
+    setLiveBanner(null)
+    setQrTableNumber(null)
+    setChangePasswordOpen(false)
   }, [resolvedTenant.id])
 
   const handleIncomingAlert = useCallback(
     (alert: LiveAlert) => {
-      if (!adminPin || alert.acknowledged) return
+      if (!adminToken || alert.acknowledged) return
       setLiveBanner(alert)
       if (soundEnabled && alert.type !== 'club') {
         playSoftChime(alert.type)
       }
     },
-    [adminPin, soundEnabled]
+    [adminToken, soundEnabled]
   )
 
   const { tenant, state, syncMode } = useTenantRealtime(tenantId, {
     onIncomingAlert: handleIncomingAlert,
+    onUnauthorized: handleUnauthorized,
     pollIntervalMs: 4000,
-    adminPin,
-    enabled: Boolean(adminPin),
+    adminToken,
+    enabled: Boolean(adminToken),
   })
+
+  // Cargar equipo de mozos al abrir Cierre de Turno para la tabla de rendimiento
+  useEffect(() => {
+    if (!adminToken || activeTab !== 'shift') return
+
+    let cancelled = false
+    const loadWaiters = async () => {
+      try {
+        const res = await realtimeStore.listWaiters(tenant.id)
+        if (!cancelled && res.ok) {
+          setWaiters(res.waiters)
+        }
+      } catch {
+        // Mantener lista previa ante fallo transitorio
+      }
+    }
+
+    void loadWaiters()
+    return () => {
+      cancelled = true
+    }
+  }, [adminToken, activeTab, tenant.id])
 
   // Auto-ocultar el banner en vivo de Caja cuando un mozo (o cualquier dispositivo) atiende la alerta o mesa
   useEffect(() => {
@@ -200,10 +258,10 @@ export function AdminDashboardPage() {
   }, [waiterToast])
 
   useEffect(() => {
-    document.title = adminPin
-      ? `${tenant.name} · Panel Caja y Salón`
-      : `${tenant.name} · Acceso Caja y Salón`
-  }, [tenant.name, adminPin])
+    document.title = adminToken
+      ? `${tenant.name} · Panel de Gestión`
+      : `${tenant.name} · Acceso a Gestión`
+  }, [tenant.name, adminToken])
 
   const tablesList = useMemo(
     () =>
@@ -211,29 +269,60 @@ export function AdminDashboardPage() {
     [state.tables]
   )
 
+  const todayKey = toLocalDateKey(new Date())
+
+  // En la vista en vivo del Salón mostramos comandas abiertas y las del turno de hoy
+  // (evitando saturar cocina/barra con comandas cerradas de días anteriores)
+  const liveShiftOrders = useMemo(
+    () =>
+      state.orders.filter((o) => {
+        if (!o.isClosed) return true
+        const dt = new Date(o.createdAt)
+        if (Number.isNaN(dt.getTime())) return false
+        return toLocalDateKey(dt) === todayKey
+      }),
+    [state.orders, todayKey]
+  )
+
   const activeTablesCount = tablesList.filter((t) => t.status !== 'free').length
   const urgentTablesCount = tablesList.filter(
     (t) => t.status === 'calling_waiter' || t.status === 'requesting_bill'
   ).length
-  const pendingOrdersCount = state.orders.filter((o) => o.status !== 'delivered').length
-  const totalRevenue = state.orders.reduce((sum, o) => sum + o.total, 0)
+  const pendingOrdersCount = state.orders.filter(
+    (o) => !o.isClosed && o.status !== 'delivered'
+  ).length
+  const totalRevenue = liveShiftOrders.reduce((sum, o) => sum + o.total, 0)
   const dormantClubCount = state.clubMembers.filter(
     (m) => m.daysSinceLastVisit >= 30
   ).length
 
+  const menuItems = useMemo(
+    () => (Array.isArray(state.menu) ? state.menu : tenant.menu),
+    [state.menu, tenant.menu]
+  )
+  const outOfStockCount = useMemo(
+    () => menuItems.filter((item) => item.inStock === false).length,
+    [menuItems]
+  )
+
+  const requireGeofence = Boolean(state.settings?.requireGeofence)
+  const geofenceRadius = state.settings?.location?.radiusMeters ?? 150
+
   const visibleOrders = useMemo(() => {
     const filtered =
       orderFilter === 'active'
-        ? state.orders.filter((o) => o.status !== 'delivered')
-        : state.orders
+        ? state.orders.filter((o) => !o.isClosed && o.status !== 'delivered')
+        : liveShiftOrders
 
     return [...filtered].sort((a, b) => {
+      const closedDiff = Number(Boolean(a.isClosed)) - Number(Boolean(b.isClosed))
+      if (closedDiff !== 0) return closedDiff
       const priorityDiff =
         ORDER_STATUS_PRIORITY[a.status] - ORDER_STATUS_PRIORITY[b.status]
       if (priorityDiff !== 0) return priorityDiff
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     })
-  }, [state.orders, orderFilter])
+  }, [state.orders, liveShiftOrders, orderFilter])
 
   const handleToggleSound = () => {
     const next = !soundEnabled
@@ -241,18 +330,43 @@ export function AdminDashboardPage() {
     if (next) playSoftChime('order')
   }
 
-  const handleLockPanel = () => {
-    realtimeStore.clearAdminPin(tenant.id)
-    setPinSession({ tenantId: tenant.id, pin: null })
-    setLiveBanner(null)
-    setQrTableNumber(null)
+  const handleToggleGeofence = async () => {
+    if (togglingGeofence) return
+    setTogglingGeofence(true)
+    const nextValue = !requireGeofence
+    try {
+      const res = await realtimeStore.updateTenantSettings(tenant.id, {
+        requireGeofence: nextValue,
+      })
+      if (res.ok) {
+        setWaiterToast(
+          nextValue
+            ? `Geocerca GPS (${geofenceRadius}m) activada: solo pedidos dentro del local.`
+            : 'Modo Demo activo: pedidos sin restricción de ubicación GPS.'
+        )
+      } else {
+        setWaiterToast(res.error || 'No se pudo actualizar la configuración de geocerca.')
+      }
+    } catch {
+      setWaiterToast('Sin conexión al cambiar la geocerca GPS.')
+    } finally {
+      setTogglingGeofence(false)
+    }
   }
 
-  if (!adminPin) {
+  const handleLockPanel = () => {
+    realtimeStore.clearAdminToken(tenant.id)
+    setTokenSession({ tenantId: tenant.id, token: null })
+    setLiveBanner(null)
+    setQrTableNumber(null)
+    setChangePasswordOpen(false)
+  }
+
+  if (!adminToken) {
     return (
       <AdminLockScreen
         tenant={tenant}
-        onUnlocked={(pin) => setPinSession({ tenantId: tenant.id, pin })}
+        onUnlocked={(token) => setTokenSession({ tenantId: tenant.id, token })}
       />
     )
   }
@@ -261,13 +375,13 @@ export function AdminDashboardPage() {
     <div className="min-h-dvh bg-background text-foreground">
       {/* Barra superior responsiva */}
       <header className="sticky top-0 z-30 border-b border-border bg-card/95 backdrop-blur-sm">
-        <div className="mx-auto max-w-[1400px] px-4 sm:px-5 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-4">
+        <div className="mx-auto max-w-[1400px] px-4 sm:px-5 lg:px-8 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <TenantLogo tenant={tenant} size="sm" />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="font-editorial text-base sm:text-lg font-semibold leading-tight truncate">
-                  {tenant.name} · Caja y Salón
+                  {tenant.name} · Gestión
                 </h1>
                 <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-free-soft text-status-free px-2.5 py-0.5 text-xs font-semibold shrink-0">
                   <span className="relative inline-flex size-2 items-center justify-center">
@@ -294,7 +408,56 @@ export function AdminDashboardPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            {/* Interruptor rápido Geocerca GPS / Modo Demo */}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={requireGeofence}
+              data-testid="geofence-toggle"
+              disabled={togglingGeofence}
+              onClick={() => void handleToggleGeofence()}
+              title={
+                requireGeofence
+                  ? `Geocerca GPS activa (${geofenceRadius}m): exige ubicación dentro del local`
+                  : `Modo Demo: permite pedidos sin validar radio GPS (${geofenceRadius}m)`
+              }
+              className={cn(
+                'inline-flex min-h-11 items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 text-xs font-semibold transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60',
+                requireGeofence
+                  ? 'border-status-free/45 bg-free-soft text-status-free hover:border-status-free/70'
+                  : 'border-status-waiter/55 bg-waiter-soft text-foreground hover:border-status-waiter'
+              )}
+            >
+              {togglingGeofence ? (
+                <Loader2 className="size-3.5 animate-spin shrink-0" />
+              ) : requireGeofence ? (
+                <MapPin className="size-3.5 shrink-0" />
+              ) : (
+                <MapPinOff className="size-3.5 text-status-waiter shrink-0" />
+              )}
+              <span className="sm:hidden">
+                {requireGeofence ? `GPS ${geofenceRadius}m` : 'GPS: Demo'}
+              </span>
+              <span className="hidden sm:inline whitespace-nowrap">
+                Geocerca GPS ({geofenceRadius}m):{' '}
+                <strong>{requireGeofence ? 'Activa' : 'Modo Demo'}</strong>
+              </span>
+            </button>
+
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="change-password-button"
+              onClick={() => setChangePasswordOpen(true)}
+              title="Cambiar contraseña de gestión"
+              aria-label="Cambiar contraseña"
+              className="min-h-11"
+            >
+              <KeyRound className="size-4 text-secondary" />
+              <span className="hidden xl:inline">Contraseña</span>
+            </Button>
+
             <Button
               variant="outline"
               size="sm"
@@ -306,12 +469,12 @@ export function AdminDashboardPage() {
               {soundEnabled ? (
                 <>
                   <Volume2 className="size-4 text-primary" />
-                  <span className="hidden md:inline">Sonido activo</span>
+                  <span className="hidden 2xl:inline">Sonido activo</span>
                 </>
               ) : (
                 <>
                   <VolumeX className="size-4 text-muted-foreground" />
-                  <span className="hidden md:inline">Silenciado</span>
+                  <span className="hidden 2xl:inline">Silenciado</span>
                 </>
               )}
             </Button>
@@ -328,7 +491,7 @@ export function AdminDashboardPage() {
               className="min-h-11"
             >
               <RotateCcw className="size-4" />
-              <span className="hidden lg:inline">Reiniciar demo</span>
+              <span className="hidden 2xl:inline">Reiniciar demo</span>
             </Button>
 
             <Button
@@ -336,12 +499,12 @@ export function AdminDashboardPage() {
               size="sm"
               data-testid="lock-admin-panel"
               onClick={handleLockPanel}
-              title="Bloquear panel con PIN"
+              title="Bloquear panel de gestión"
               aria-label="Bloquear panel"
               className="min-h-11"
             >
               <Lock className="size-4 text-muted-foreground" />
-              <span className="hidden sm:inline">Bloquear panel</span>
+              <span className="hidden lg:inline">Bloquear</span>
             </Button>
 
             <Link
@@ -358,7 +521,7 @@ export function AdminDashboardPage() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1400px] px-5 lg:px-8 py-6 space-y-6">
+      <main className="mx-auto max-w-[1400px] px-4 sm:px-5 lg:px-8 py-6 space-y-6">
         {/* Banner instantáneo de alerta en tiempo real */}
         <AnimatePresence mode="wait" initial={false}>
           {liveBanner ? (
@@ -426,7 +589,7 @@ export function AdminDashboardPage() {
                     <Button
                       size="sm"
                       onClick={() => {
-                        realtimeStore.markTableAttended(tenant.id, liveBanner.tableNumber!)
+                        void realtimeStore.markTableAttended(tenant.id, liveBanner.tableNumber!)
                         setLiveBanner(null)
                       }}
                     >
@@ -439,7 +602,7 @@ export function AdminDashboardPage() {
                     variant="outline"
                     size="sm"
                     onClick={() => {
-                      realtimeStore.acknowledgeAlerts(tenant.id)
+                      void realtimeStore.acknowledgeAlerts(tenant.id)
                       setLiveBanner(null)
                     }}
                   >
@@ -467,7 +630,7 @@ export function AdminDashboardPage() {
         </AnimatePresence>
 
         {/* KPIs del turno */}
-        <section className="grid grid-cols-2 lg:grid-cols-4 gap-4" aria-label="Resumen operativo">
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4" aria-label="Resumen operativo">
           <Card className="p-4 space-y-1">
             <p className="text-xs font-medium text-muted-foreground">Mesas activas</p>
             <div className="flex items-baseline justify-between gap-2">
@@ -498,7 +661,7 @@ export function AdminDashboardPage() {
                 {pendingOrdersCount}
               </p>
               <span className="text-xs text-muted-foreground tabular-nums">
-                {state.orders.length} totales
+                {liveShiftOrders.length} hoy
               </span>
             </div>
           </Card>
@@ -527,16 +690,17 @@ export function AdminDashboardPage() {
         <LayoutGroup id="admin-nav-tabs">
           <div
             role="tablist"
-            aria-label="Módulos de administración"
+            aria-label="Módulos de gestión"
             className="flex flex-wrap items-center gap-2 border-b border-border pb-3"
           >
             <button
               type="button"
               role="tab"
+              data-testid="admin-tab-salon"
               aria-selected={activeTab === 'salon'}
               onClick={() => setActiveTab('salon')}
               className={cn(
-                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                'relative inline-flex min-h-11 items-center gap-2 rounded-xl border px-3.5 sm:px-4 py-2 text-sm font-semibold transition-colors cursor-pointer select-none',
                 activeTab === 'salon'
                   ? 'border-transparent text-primary-foreground'
                   : 'border-border bg-card text-foreground hover:bg-subtle'
@@ -564,11 +728,70 @@ export function AdminDashboardPage() {
             <button
               type="button"
               role="tab"
+              data-testid="admin-tab-menu"
+              aria-selected={activeTab === 'menu'}
+              onClick={() => setActiveTab('menu')}
+              className={cn(
+                'relative inline-flex min-h-11 items-center gap-2 rounded-xl border px-3.5 sm:px-4 py-2 text-sm font-semibold transition-colors cursor-pointer select-none',
+                activeTab === 'menu'
+                  ? 'border-transparent text-primary-foreground'
+                  : 'border-border bg-card text-foreground hover:bg-subtle'
+              )}
+            >
+              {activeTab === 'menu' && (
+                <motion.div
+                  layoutId="adminActiveTab"
+                  transition={TAB_SPRING}
+                  className="absolute -inset-px rounded-xl bg-primary shadow-xs"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-2">
+                <UtensilsCrossed className="size-4" />
+                Carta & Stock
+                {outOfStockCount > 0 && (
+                  <span className="rounded-full bg-status-bill text-white px-2 py-0.5 text-xs font-bold tabular-nums">
+                    {outOfStockCount}
+                  </span>
+                )}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              data-testid="admin-tab-shift"
+              aria-selected={activeTab === 'shift'}
+              onClick={() => setActiveTab('shift')}
+              className={cn(
+                'relative inline-flex min-h-11 items-center gap-2 rounded-xl border px-3.5 sm:px-4 py-2 text-sm font-semibold transition-colors cursor-pointer select-none',
+                activeTab === 'shift'
+                  ? 'border-transparent text-primary-foreground'
+                  : 'border-border bg-card text-foreground hover:bg-subtle'
+              )}
+            >
+              {activeTab === 'shift' && (
+                <motion.div
+                  layoutId="adminActiveTab"
+                  transition={TAB_SPRING}
+                  className="absolute -inset-px rounded-xl bg-primary shadow-xs"
+                  aria-hidden="true"
+                />
+              )}
+              <span className="relative z-10 inline-flex items-center gap-2">
+                <BarChart3 className="size-4" />
+                Cierre de Turno
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
               data-testid="admin-tab-waiters"
               aria-selected={activeTab === 'waiters'}
               onClick={() => setActiveTab('waiters')}
               className={cn(
-                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                'relative inline-flex min-h-11 items-center gap-2 rounded-xl border px-3.5 sm:px-4 py-2 text-sm font-semibold transition-colors cursor-pointer select-none',
                 activeTab === 'waiters'
                   ? 'border-transparent text-primary-foreground'
                   : 'border-border bg-card text-foreground hover:bg-subtle'
@@ -591,10 +814,11 @@ export function AdminDashboardPage() {
             <button
               type="button"
               role="tab"
+              data-testid="admin-tab-club"
               aria-selected={activeTab === 'club'}
               onClick={() => setActiveTab('club')}
               className={cn(
-                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                'relative inline-flex min-h-11 items-center gap-2 rounded-xl border px-3.5 sm:px-4 py-2 text-sm font-semibold transition-colors cursor-pointer select-none',
                 activeTab === 'club'
                   ? 'border-transparent text-primary-foreground'
                   : 'border-border bg-card text-foreground hover:bg-subtle'
@@ -617,10 +841,11 @@ export function AdminDashboardPage() {
             <button
               type="button"
               role="tab"
+              data-testid="admin-tab-ai"
               aria-selected={activeTab === 'ai'}
               onClick={() => setActiveTab('ai')}
               className={cn(
-                'relative inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-semibold transition-colors cursor-pointer select-none',
+                'relative inline-flex min-h-11 items-center gap-2 rounded-xl border px-3.5 sm:px-4 py-2 text-sm font-semibold transition-colors cursor-pointer select-none',
                 activeTab === 'ai'
                   ? 'border-transparent text-primary-foreground'
                   : 'border-border bg-card text-foreground hover:bg-subtle'
@@ -636,7 +861,7 @@ export function AdminDashboardPage() {
               )}
               <span className="relative z-10 inline-flex items-center gap-2">
                 <Sparkles className="size-4" />
-                Diagnóstico IA del Local
+                Diagnóstico IA
               </span>
             </button>
           </div>
@@ -902,7 +1127,10 @@ export function AdminDashboardPage() {
                                   size="sm"
                                   className="w-full"
                                   onClick={() =>
-                                    realtimeStore.markTableAttended(tenant.id, table.tableNumber)
+                                    void realtimeStore.markTableAttended(
+                                      tenant.id,
+                                      table.tableNumber
+                                    )
                                   }
                                 >
                                   <Check className="size-3.5" />
@@ -918,7 +1146,11 @@ export function AdminDashboardPage() {
                                   variant="destructive"
                                   className="w-full"
                                   onClick={() =>
-                                    realtimeStore.closeTable(tenant.id, table.tableNumber)
+                                    void realtimeStore.closeTable(
+                                      tenant.id,
+                                      table.tableNumber,
+                                      table.paymentMethod
+                                    )
                                   }
                                 >
                                   <CheckCircle2 className="size-3.5" />
@@ -934,7 +1166,11 @@ export function AdminDashboardPage() {
                                   variant="outline"
                                   className="w-full"
                                   onClick={() =>
-                                    realtimeStore.closeTable(tenant.id, table.tableNumber)
+                                    void realtimeStore.closeTable(
+                                      tenant.id,
+                                      table.tableNumber,
+                                      table.paymentMethod
+                                    )
                                   }
                                 >
                                   Cerrar mesa
@@ -963,7 +1199,7 @@ export function AdminDashboardPage() {
 
               {/* Comandas en Tiempo Real */}
               <section className="space-y-4">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="font-editorial text-2xl font-semibold text-foreground">
                       Comandas en Tiempo Real
@@ -993,7 +1229,7 @@ export function AdminDashboardPage() {
                             aria-hidden="true"
                           />
                         )}
-                        <span className="relative z-10">Todas ({state.orders.length})</span>
+                        <span className="relative z-10">Turno ({liveShiftOrders.length})</span>
                       </button>
                       <button
                         type="button"
@@ -1068,20 +1304,22 @@ export function AdminDashboardPage() {
                               }}
                               className={cn(
                                 'rounded-xl border border-border bg-card text-card-foreground p-4 space-y-3 transition-colors duration-200',
-                                isClubRedemption
-                                  ? order.status === 'delivered'
-                                    ? 'border-accent/65 bg-accent-soft/30'
-                                    : 'border-2 border-accent bg-accent-soft/55 shadow-xs'
-                                  : [
-                                      order.status === 'new' &&
-                                        'border-primary/45 bg-primary-soft/35',
-                                      order.status === 'preparing' &&
-                                        'border-status-waiter/45 bg-waiter-soft/20',
-                                      order.status === 'ready' &&
-                                        'border-accent bg-accent-soft/45 shadow-xs',
-                                      order.status === 'delivered' &&
-                                        'border-border/80 bg-subtle/35',
-                                    ]
+                                order.isClosed
+                                  ? 'border-border/75 bg-subtle/40 opacity-85'
+                                  : isClubRedemption
+                                    ? order.status === 'delivered'
+                                      ? 'border-accent/65 bg-accent-soft/30'
+                                      : 'border-2 border-accent bg-accent-soft/55 shadow-xs'
+                                    : [
+                                        order.status === 'new' &&
+                                          'border-primary/45 bg-primary-soft/35',
+                                        order.status === 'preparing' &&
+                                          'border-status-waiter/45 bg-waiter-soft/20',
+                                        order.status === 'ready' &&
+                                          'border-accent bg-accent-soft/45 shadow-xs',
+                                        order.status === 'delivered' &&
+                                          'border-border/80 bg-subtle/35',
+                                      ]
                               )}
                             >
                               <div className="flex items-start justify-between gap-2">
@@ -1098,6 +1336,14 @@ export function AdminDashboardPage() {
                                       >
                                         <Gift className="size-3" />
                                         Canje Club · $0
+                                      </Badge>
+                                    )}
+                                    {order.isClosed && (
+                                      <Badge variant="outline" className="text-[11px]">
+                                        Cobrada
+                                        {order.paymentMethod
+                                          ? ` · ${PAYMENT_LABEL[order.paymentMethod]}`
+                                          : ''}
                                       </Badge>
                                     )}
                                     <span className="text-xs font-semibold text-foreground">
@@ -1180,7 +1426,7 @@ export function AdminDashboardPage() {
                                   )}
                                 </div>
 
-                                {statusMeta.next ? (
+                                {statusMeta.next && !order.isClosed ? (
                                   <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
                                     <Button
                                       size="sm"
@@ -1191,7 +1437,7 @@ export function AdminDashboardPage() {
                                           : 'secondary'
                                       }
                                       onClick={() =>
-                                        realtimeStore.updateOrderStatus(
+                                        void realtimeStore.updateOrderStatus(
                                           tenant.id,
                                           order.id,
                                           statusMeta.next!
@@ -1212,7 +1458,9 @@ export function AdminDashboardPage() {
                                     <CheckCircle2 className="size-4" />
                                     {order.handledByWaiter
                                       ? `Entregado · ${order.handledByWaiter}`
-                                      : 'Servido en mesa'}
+                                      : order.isClosed
+                                        ? 'Mesa cerrada'
+                                        : 'Servido en mesa'}
                                   </motion.span>
                                 )}
                               </div>
@@ -1224,6 +1472,36 @@ export function AdminDashboardPage() {
                   </div>
                 </LayoutGroup>
               </section>
+            </motion.div>
+          )}
+
+          {activeTab === 'menu' && (
+            <motion.div
+              key="tab-menu"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            >
+              <MenuManagerPanel tenant={tenant} items={menuItems} />
+            </motion.div>
+          )}
+
+          {activeTab === 'shift' && (
+            <motion.div
+              key="tab-shift"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            >
+              <ShiftClosePanel
+                tenant={tenant}
+                orders={state.orders}
+                tables={state.tables}
+                waiters={waiters}
+                clubMembers={state.clubMembers}
+              />
             </motion.div>
           )}
 
@@ -1269,6 +1547,19 @@ export function AdminDashboardPage() {
         tenant={tenant}
         tableNumber={qrTableNumber}
         onClose={() => setQrTableNumber(null)}
+      />
+
+      <ChangePasswordModal
+        tenant={tenant}
+        open={changePasswordOpen}
+        onClose={() => setChangePasswordOpen(false)}
+        onPasswordChanged={() => {
+          setTokenSession({
+            tenantId: tenant.id,
+            token: realtimeStore.getStoredAdminToken(tenant.id),
+          })
+          setWaiterToast('Contraseña de Gestión actualizada correctamente.')
+        }}
       />
     </div>
   )

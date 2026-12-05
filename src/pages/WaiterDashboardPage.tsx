@@ -163,8 +163,8 @@ export function WaiterDashboardPage() {
     onIncomingAlert: handleIncomingAlert,
     onUnauthorized: handleSessionRevoked,
     pollIntervalMs: 3500,
-    adminPin: null,
-    waiterPin: session?.pin ?? null,
+    adminToken: null,
+    waiterToken: session?.token ?? null,
     enabled: Boolean(session),
   })
 
@@ -297,7 +297,7 @@ export function WaiterDashboardPage() {
     try {
       const res = await realtimeStore.waiterAckTableAlert(
         tenant.id,
-        session.pin,
+        session.token,
         tableNumber
       )
       if (res.unauthorized) {
@@ -319,7 +319,7 @@ export function WaiterDashboardPage() {
     const key = `order-${orderId}`
     setBusyKey(key)
     try {
-      const res = await realtimeStore.waiterDeliverOrder(tenant.id, session.pin, orderId)
+      const res = await realtimeStore.waiterDeliverOrder(tenant.id, session.token, orderId)
       if (res.unauthorized) {
         handleSessionRevoked()
         return

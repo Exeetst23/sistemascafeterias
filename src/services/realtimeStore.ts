@@ -1,9 +1,13 @@
 import { resolveTenant } from '@/config/tenants'
 import type {
+  AdminLoginResult,
   CartItem,
   ClubMember,
   ClubSession,
+  GeoCoords,
   LiveAlert,
+  MenuItemUpsertPayload,
+  MenuMutationResult,
   Order,
   OrderStatus,
   OrderSubmitResult,
@@ -11,6 +15,7 @@ import type {
   RedeemRewardResult,
   SendOtpResult,
   TableState,
+  TenantPublicSettings,
   TenantRuntimeState,
   VerifyAdminPinResult,
   VerifyOtpResult,
@@ -22,13 +27,20 @@ import type {
 export type SyncMode = 'cloud' | 'local'
 
 export interface SyncFromCloudOptions {
+  adminToken?: string | null
+  waiterToken?: string | null
+  /** @deprecated usar adminToken */
   adminPin?: string | null
+  /** @deprecated usar waiterToken */
   waiterPin?: string | null
 }
 
 export interface SalonActionResult {
   ok: boolean
   alert?: LiveAlert
+  code?: 'OUT_OF_GEOFENCE'
+  distanceMeters?: number
+  radiusMeters?: number
   error?: string
 }
 
@@ -49,12 +61,43 @@ export interface RealtimeRepository {
     listener: (state: TenantRuntimeState, alert?: LiveAlert, mode?: SyncMode) => void
   ): () => void
 
-  // Admin PIN (100% validado en el servidor Worker)
+  // Admin Auth (PBKDF2 + Bearer HMAC-SHA256 12h)
+  loginAdmin(tenantId: string, password: string): Promise<AdminLoginResult>
+  getStoredAdminToken(tenantId: string): string | null
+  clearAdminToken(tenantId: string): void
+  changeAdminPassword(
+    tenantId: string,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }>
+
+  // Aliases retrocompatibles de Admin Auth
   verifyAdminPin(tenantId: string, pin: string): Promise<VerifyAdminPinResult>
   getStoredAdminPin(tenantId: string): string | null
   clearAdminPin(tenantId: string): void
 
-  // Gestión de Mozos (Admin) y Operaciones de Salón (Mozo con X-Waiter-Pin)
+  // Catálogo Dinámico & Stock (Admin Bearer) y Configuración
+  createMenuItem(
+    tenantId: string,
+    payload: MenuItemUpsertPayload
+  ): Promise<MenuMutationResult>
+  updateMenuItem(
+    tenantId: string,
+    itemId: string,
+    payload: Partial<MenuItemUpsertPayload>
+  ): Promise<MenuMutationResult>
+  toggleMenuItemStock(
+    tenantId: string,
+    itemId: string,
+    inStock: boolean
+  ): Promise<MenuMutationResult>
+  deleteMenuItem(tenantId: string, itemId: string): Promise<MenuMutationResult>
+  updateTenantSettings(
+    tenantId: string,
+    payload: { requireGeofence: boolean }
+  ): Promise<{ ok: boolean; settings?: TenantPublicSettings; error?: string }>
+
+  // Gestión de Mozos (Admin Bearer) y Operaciones de Salón (Mozo Bearer)
   authenticateWaiterPin(tenantId: string, pin: string): Promise<WaiterAuthResult>
   getStoredWaiterSession(tenantId: string): WaiterSession | null
   clearWaiterSession(tenantId: string): void
@@ -76,12 +119,12 @@ export interface RealtimeRepository {
   ): Promise<{ ok: boolean; waiters?: WaiterProfile[]; error?: string }>
   waiterAckTableAlert(
     tenantId: string,
-    waiterPin: string,
+    waiterToken: string,
     tableNumber: number
   ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }>
   waiterDeliverOrder(
     tenantId: string,
-    waiterPin: string,
+    waiterToken: string,
     orderId: string
   ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }>
 
@@ -98,7 +141,8 @@ export interface RealtimeRepository {
     tenantId: string,
     rewardId: string,
     tableNumber: number,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    geo?: GeoCoords
   ): Promise<RedeemRewardResult>
 
   // Salón & Pedidos
@@ -107,19 +151,29 @@ export interface RealtimeRepository {
     tableNumber: number,
     items: CartItem[],
     customerName?: string,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    geo?: GeoCoords
   ): Promise<OrderSubmitResult>
-  callWaiter(tenantId: string, tableNumber: number): Promise<SalonActionResult>
+  callWaiter(
+    tenantId: string,
+    tableNumber: number,
+    geo?: GeoCoords
+  ): Promise<SalonActionResult>
   requestBill(
     tenantId: string,
     tableNumber: number,
-    paymentMethod: PaymentMethod
+    paymentMethod: PaymentMethod,
+    geo?: GeoCoords
   ): Promise<SalonActionResult>
 
-  // Operaciones administrativas (envían X-Admin-Pin automáticamente)
+  // Operaciones administrativas (envían Authorization: Bearer automáticamente)
   updateOrderStatus(tenantId: string, orderId: string, status: OrderStatus): Promise<boolean>
   markTableAttended(tenantId: string, tableNumber: number): Promise<boolean>
-  closeTable(tenantId: string, tableNumber: number): Promise<boolean>
+  closeTable(
+    tenantId: string,
+    tableNumber: number,
+    paymentMethod?: PaymentMethod
+  ): Promise<boolean>
   addClubPointsManual(
     tenantId: string,
     memberId: string,
@@ -136,7 +190,8 @@ export interface RealtimeRepository {
 
 const STORAGE_PREFIX = 'gastro_saas_v1_'
 const CHANNEL_PREFIX = 'gastro_saas_rt_'
-const ADMIN_PIN_PREFIX = 'admin_pin_'
+const ADMIN_TOKEN_PREFIX = 'admin_token_'
+const LEGACY_ADMIN_PIN_PREFIX = 'admin_pin_'
 const WAITER_SESSION_PREFIX = 'waiter_session_'
 const CLUB_SESSION_PREFIX = 'club_session_'
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
@@ -376,10 +431,37 @@ function createInitialState(tenantId: string): TenantRuntimeState {
   return {
     tenantId: tenant.id,
     tables,
-    orders: seedOrders,
+    orders: seedOrders.map((ord) => ({ ...ord, isClosed: false })),
     clubMembers: seedMembers,
     alerts: [],
+    menu: tenant.menu.map((m, idx) => ({ ...m, inStock: true, sortOrder: idx * 10 })),
+    settings: {
+      requireGeofence: false,
+      location: tenant.location,
+    },
     updatedAt: new Date().toISOString(),
+  }
+}
+
+function normalizeRuntimeState(
+  tenantId: string,
+  state: TenantRuntimeState
+): TenantRuntimeState {
+  const tenant = resolveTenant(tenantId)
+  const menu = Array.isArray(state.menu)
+    ? state.menu
+    : tenant.menu.map((m, idx) => ({ ...m, inStock: true, sortOrder: idx * 10 }))
+  const settings: TenantPublicSettings =
+    state.settings && state.settings.location
+      ? state.settings
+      : {
+          requireGeofence: false,
+          location: tenant.location,
+        }
+  return {
+    ...state,
+    menu,
+    settings,
   }
 }
 
@@ -387,8 +469,12 @@ function storageKey(tenantId: string): string {
   return `${STORAGE_PREFIX}${tenantId}`
 }
 
-function adminPinKey(tenantId: string): string {
-  return `${ADMIN_PIN_PREFIX}${tenantId}`
+function adminTokenKey(tenantId: string): string {
+  return `${ADMIN_TOKEN_PREFIX}${tenantId}`
+}
+
+function legacyAdminPinKey(tenantId: string): string {
+  return `${LEGACY_ADMIN_PIN_PREFIX}${tenantId}`
 }
 
 function clubSessionKey(tenantId: string): string {
@@ -424,23 +510,27 @@ class CloudRealtimeStore implements RealtimeRepository {
   private seenAlertIds = new Map<string, Set<string>>()
   private initializedCloudTenants = new Set<string>()
   private pendingMutations = new Map<string, number>()
-  private adminPins = new Map<string, string>()
+  private adminTokens = new Map<string, string>()
   private syncMode: SyncMode = 'local'
 
   getSyncMode(): SyncMode {
     return this.syncMode
   }
 
-  getStoredAdminPin(tenantId: string): string | null {
+  getStoredAdminToken(tenantId: string): string | null {
     const resolved = resolveTenant(tenantId).id
-    const fromMem = this.adminPins.get(resolved)
+    const fromMem = this.adminTokens.get(resolved)
     if (fromMem) return fromMem
     if (typeof window === 'undefined') return null
     try {
-      const stored = window.sessionStorage.getItem(adminPinKey(resolved))
-      if (stored && stored.trim().length > 0) {
-        this.adminPins.set(resolved, stored.trim())
-        return stored.trim()
+      const stored = window.sessionStorage.getItem(adminTokenKey(resolved))
+      if (stored && stored.trim().includes('.')) {
+        const clean = stored.trim()
+        this.adminTokens.set(resolved, clean)
+        return clean
+      }
+      if (stored) {
+        window.sessionStorage.removeItem(adminTokenKey(resolved))
       }
     } catch {
       // Ignorar si sessionStorage no está disponible
@@ -448,34 +538,36 @@ class CloudRealtimeStore implements RealtimeRepository {
     return null
   }
 
-  private saveAdminPin(tenantId: string, pin: string): void {
+  private saveAdminToken(tenantId: string, token: string): void {
     const resolved = resolveTenant(tenantId).id
-    const clean = pin.trim()
-    this.adminPins.set(resolved, clean)
+    const clean = token.trim()
+    this.adminTokens.set(resolved, clean)
     if (typeof window === 'undefined') return
     try {
-      window.sessionStorage.setItem(adminPinKey(resolved), clean)
+      window.sessionStorage.setItem(adminTokenKey(resolved), clean)
+      window.sessionStorage.removeItem(legacyAdminPinKey(resolved))
     } catch {
       // Ignorar
     }
   }
 
-  clearAdminPin(tenantId: string): void {
+  clearAdminToken(tenantId: string): void {
     const resolved = resolveTenant(tenantId).id
-    this.adminPins.delete(resolved)
+    this.adminTokens.delete(resolved)
     if (typeof window === 'undefined') return
     try {
-      window.sessionStorage.removeItem(adminPinKey(resolved))
+      window.sessionStorage.removeItem(adminTokenKey(resolved))
+      window.sessionStorage.removeItem(legacyAdminPinKey(resolved))
     } catch {
       // Ignorar
     }
   }
 
-  async verifyAdminPin(tenantId: string, pin: string): Promise<VerifyAdminPinResult> {
+  async loginAdmin(tenantId: string, password: string): Promise<AdminLoginResult> {
     const tenant = resolveTenant(tenantId)
-    const cleanPin = pin.trim()
-    if (!cleanPin) {
-      return { ok: false, error: 'Ingresá el PIN de administrador.' }
+    const cleanPassword = password.trim()
+    if (!cleanPassword) {
+      return { ok: false, error: 'Ingresá la contraseña de administración.' }
     }
 
     if (typeof fetch === 'undefined') {
@@ -483,25 +575,29 @@ class CloudRealtimeStore implements RealtimeRepository {
     }
 
     try {
-      const res = await fetchWithTimeout(`${apiBase(tenant.id)}/admin/verify-pin`, {
+      const res = await fetchWithTimeout(`${apiBase(tenant.id)}/auth/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Pin': cleanPin,
         },
-        body: JSON.stringify({ pin: cleanPin }),
+        body: JSON.stringify({ password: cleanPassword }),
       })
 
       if (isJsonResponse(res)) {
-        const data = (await res.json()) as VerifyAdminPinResult
-        if (res.ok && data.ok) {
+        const data = (await res.json()) as AdminLoginResult
+        if (res.ok && data.ok && data.token) {
           this.syncMode = 'cloud'
-          this.saveAdminPin(tenant.id, cleanPin)
-          return { ok: true }
+          this.saveAdminToken(tenant.id, data.token)
+          return {
+            ok: true,
+            token: data.token,
+            expiresAt: data.expiresAt,
+            role: data.role ?? 'admin',
+          }
         }
         return {
           ok: false,
-          error: data.error || 'PIN incorrecto.',
+          error: data.error || 'Contraseña incorrecta.',
           retryAfterSeconds: data.retryAfterSeconds,
           attemptsRemaining: data.attemptsRemaining,
         }
@@ -516,6 +612,295 @@ class CloudRealtimeStore implements RealtimeRepository {
         ok: false,
         error: 'Sin conexión con el servidor. Verificá tu señal e intentá de nuevo.',
       }
+    }
+  }
+
+  async changeAdminPassword(
+    tenantId: string,
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    const token = this.getStoredAdminToken(resolved)
+    if (!token || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/auth/change-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: currentPassword.trim(),
+          newPassword: newPassword.trim(),
+        }),
+      })
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'El servidor no respondió correctamente.' }
+      }
+
+      const data = (await res.json()) as {
+        ok?: boolean
+        token?: string
+        expiresAt?: string
+        error?: string
+      }
+
+      if (res.ok && data.ok && data.token) {
+        this.saveAdminToken(resolved, data.token)
+        return { ok: true }
+      }
+
+      return {
+        ok: false,
+        error: data.error || 'No se pudo actualizar la contraseña.',
+      }
+    } catch {
+      return {
+        ok: false,
+        error: 'Sin conexión con el servidor. Intentá nuevamente.',
+      }
+    }
+  }
+
+  verifyAdminPin(tenantId: string, pin: string): Promise<VerifyAdminPinResult> {
+    return this.loginAdmin(tenantId, pin)
+  }
+
+  getStoredAdminPin(tenantId: string): string | null {
+    return this.getStoredAdminToken(tenantId)
+  }
+
+  clearAdminPin(tenantId: string): void {
+    this.clearAdminToken(tenantId)
+  }
+
+  async createMenuItem(
+    tenantId: string,
+    payload: MenuItemUpsertPayload
+  ): Promise<MenuMutationResult> {
+    const resolved = resolveTenant(tenantId).id
+    const token = this.getStoredAdminToken(resolved)
+    if (!token || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
+    }
+
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/menu`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      })
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'No se pudo crear el producto.' }
+      }
+
+      const data = (await res.json()) as MenuMutationResult
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'No se pudo crear el producto.' }
+      }
+
+      if (isValidState(data.state)) {
+        this.applyCloudState(resolved, data.state, {
+          suppressAlerts: true,
+          broadcast: true,
+        })
+      }
+
+      return data
+    } catch {
+      return { ok: false, error: 'Sin conexión con el servidor al crear el producto.' }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
+    }
+  }
+
+  async updateMenuItem(
+    tenantId: string,
+    itemId: string,
+    payload: Partial<MenuItemUpsertPayload>
+  ): Promise<MenuMutationResult> {
+    const resolved = resolveTenant(tenantId).id
+    const token = this.getStoredAdminToken(resolved)
+    if (!token || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
+    }
+
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/menu/${encodeURIComponent(itemId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+        }
+      )
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'No se pudo actualizar el producto.' }
+      }
+
+      const data = (await res.json()) as MenuMutationResult
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'No se pudo actualizar el producto.' }
+      }
+
+      if (isValidState(data.state)) {
+        this.applyCloudState(resolved, data.state, {
+          suppressAlerts: true,
+          broadcast: true,
+        })
+      }
+
+      return data
+    } catch {
+      return { ok: false, error: 'Sin conexión con el servidor al actualizar el producto.' }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
+    }
+  }
+
+  toggleMenuItemStock(
+    tenantId: string,
+    itemId: string,
+    inStock: boolean
+  ): Promise<MenuMutationResult> {
+    return this.updateMenuItem(tenantId, itemId, { inStock })
+  }
+
+  async deleteMenuItem(tenantId: string, itemId: string): Promise<MenuMutationResult> {
+    const resolved = resolveTenant(tenantId).id
+    const token = this.getStoredAdminToken(resolved)
+    if (!token || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
+    }
+
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/menu/${encodeURIComponent(itemId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      )
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'No se pudo eliminar el producto.' }
+      }
+
+      const data = (await res.json()) as MenuMutationResult
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'No se pudo eliminar el producto.' }
+      }
+
+      if (isValidState(data.state)) {
+        this.applyCloudState(resolved, data.state, {
+          suppressAlerts: true,
+          broadcast: true,
+        })
+      }
+
+      return data
+    } catch {
+      return { ok: false, error: 'Sin conexión con el servidor al eliminar el producto.' }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
+    }
+  }
+
+  async updateTenantSettings(
+    tenantId: string,
+    payload: { requireGeofence: boolean }
+  ): Promise<{ ok: boolean; settings?: TenantPublicSettings; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    const token = this.getStoredAdminToken(resolved)
+    if (!token || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
+    }
+
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/settings`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      })
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'No se pudo actualizar la configuración.' }
+      }
+
+      const data = (await res.json()) as {
+        ok?: boolean
+        settings?: TenantPublicSettings
+        state?: TenantRuntimeState
+        error?: string
+      }
+
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'No se pudo actualizar la configuración.' }
+      }
+
+      if (isValidState(data.state)) {
+        this.applyCloudState(resolved, data.state, {
+          suppressAlerts: true,
+          broadcast: true,
+        })
+      }
+
+      return { ok: true, settings: data.settings }
+    } catch {
+      return { ok: false, error: 'Sin conexión con el servidor.' }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
     }
   }
 
@@ -703,7 +1088,8 @@ class CloudRealtimeStore implements RealtimeRepository {
     tenantId: string,
     rewardId: string,
     tableNumber: number,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    geo?: GeoCoords
   ): Promise<RedeemRewardResult> {
     const tenant = resolveTenant(tenantId)
     const session = this.getStoredClubSession(tenant.id)
@@ -726,6 +1112,7 @@ class CloudRealtimeStore implements RealtimeRepository {
           rewardId,
           tableNumber,
           idempotencyKey: reqKey,
+          ...(geo ? { geo } : {}),
         }),
       })
 
@@ -749,6 +1136,9 @@ class CloudRealtimeStore implements RealtimeRepository {
         return {
           ok: false,
           duplicate: data.duplicate,
+          code: data.code,
+          distanceMeters: data.distanceMeters,
+          radiusMeters: data.radiusMeters,
           error: data.error || 'No se pudo completar el canje.',
         }
       }
@@ -786,10 +1176,11 @@ class CloudRealtimeStore implements RealtimeRepository {
           this.getSeenSet(tenantId).add(data.alert.id)
         }
         const current = this.getState(tenantId)
+        const normalizedIncoming = normalizeRuntimeState(tenantId, data.state)
         const mergedState: TenantRuntimeState =
-          data.state.clubMembers.length === 0 && current.clubMembers.length > 0
-            ? { ...data.state, clubMembers: current.clubMembers }
-            : data.state
+          normalizedIncoming.clubMembers.length === 0 && current.clubMembers.length > 0
+            ? { ...normalizedIncoming, clubMembers: current.clubMembers }
+            : normalizedIncoming
         this.persistCache(tenantId, mergedState)
         this.emitLocal(tenantId, mergedState, data.alert)
       }
@@ -847,6 +1238,7 @@ class CloudRealtimeStore implements RealtimeRepository {
     }
   ): TenantRuntimeState {
     this.syncMode = 'cloud'
+    const normalized = normalizeRuntimeState(tenantId, remoteState)
     const seen = this.getSeenSet(tenantId)
     const isFirstCloudLoad = !this.initializedCloudTenants.has(tenantId)
     this.initializedCloudTenants.add(tenantId)
@@ -854,11 +1246,11 @@ class CloudRealtimeStore implements RealtimeRepository {
     let newlyArrivedAlert: LiveAlert | undefined
 
     if (isFirstCloudLoad || options?.suppressAlerts) {
-      for (const alert of remoteState.alerts) {
+      for (const alert of normalized.alerts) {
         seen.add(alert.id)
       }
     } else {
-      for (const alert of remoteState.alerts) {
+      for (const alert of normalized.alerts) {
         if (!seen.has(alert.id)) {
           seen.add(alert.id)
           if (!alert.acknowledged && !newlyArrivedAlert) {
@@ -868,27 +1260,35 @@ class CloudRealtimeStore implements RealtimeRepository {
       }
     }
 
-    this.persistCache(tenantId, remoteState)
+    this.persistCache(tenantId, normalized)
     if (options?.broadcast) {
       const payload: BroadcastPayload = {
         tenantId,
-        state: remoteState,
+        state: normalized,
         alert: options.broadcastAlert,
         senderId: TAB_SENDER_ID,
       }
       this.getChannel(tenantId)?.postMessage(payload)
     }
-    this.emitLocal(tenantId, remoteState, newlyArrivedAlert)
-    return remoteState
+    this.emitLocal(tenantId, normalized, newlyArrivedAlert)
+    return normalized
   }
 
   private async runCloudMutation(
     tenantId: string,
     path: string,
-    method: 'POST' | 'PATCH' | 'PUT',
+    method: 'POST' | 'PATCH' | 'PUT' | 'DELETE',
     body: unknown,
     options?: { clearSeenAlerts?: boolean; requireAdmin?: boolean }
-  ): Promise<{ ok: boolean; status: number; error?: string; alert?: LiveAlert }> {
+  ): Promise<{
+    ok: boolean
+    status: number
+    error?: string
+    alert?: LiveAlert
+    code?: 'OUT_OF_GEOFENCE'
+    distanceMeters?: number
+    radiusMeters?: number
+  }> {
     if (typeof fetch === 'undefined') return { ok: false, status: 0 }
     const currentPending = this.pendingMutations.get(tenantId) ?? 0
     this.pendingMutations.set(tenantId, currentPending + 1)
@@ -896,9 +1296,9 @@ class CloudRealtimeStore implements RealtimeRepository {
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       if (options?.requireAdmin) {
-        const pin = this.getStoredAdminPin(tenantId)
-        if (pin) {
-          headers['X-Admin-Pin'] = pin
+        const token = this.getStoredAdminToken(tenantId)
+        if (token) {
+          headers['Authorization'] = `Bearer ${token}`
         }
       }
 
@@ -907,6 +1307,10 @@ class CloudRealtimeStore implements RealtimeRepository {
         headers,
         body: JSON.stringify(body),
       })
+
+      if (options?.requireAdmin && res.status === 401) {
+        this.clearAdminToken(tenantId)
+      }
 
       if (!isJsonResponse(res)) {
         return {
@@ -921,12 +1325,18 @@ class CloudRealtimeStore implements RealtimeRepository {
         error?: string
         alert?: LiveAlert
         state?: TenantRuntimeState
+        code?: 'OUT_OF_GEOFENCE'
+        distanceMeters?: number
+        radiusMeters?: number
       }
 
       if (!res.ok) {
         return {
           ok: false,
           status: res.status,
+          code: payload.code,
+          distanceMeters: payload.distanceMeters,
+          radiusMeters: payload.radiusMeters,
           error: payload.error || 'No se pudo completar la operación.',
         }
       }
@@ -969,17 +1379,19 @@ class CloudRealtimeStore implements RealtimeRepository {
     }
 
     try {
-      const pinToUse =
-        options && 'adminPin' in options
-          ? options.adminPin ?? null
-          : this.getStoredAdminPin(resolved)
-      const waiterPinToUse = options?.waiterPin ?? null
+      const hasAdminOption =
+        options !== undefined && ('adminToken' in options || 'adminPin' in options)
+      const adminTokenToUse = hasAdminOption
+        ? (options && 'adminToken' in options ? options.adminToken : options?.adminPin) ?? null
+        : this.getStoredAdminToken(resolved)
+      const waiterTokenToUse =
+        (options && 'waiterToken' in options ? options.waiterToken : options?.waiterPin) ?? null
 
       const headers: Record<string, string> = { Accept: 'application/json' }
-      if (pinToUse) {
-        headers['X-Admin-Pin'] = pinToUse
-      } else if (waiterPinToUse) {
-        headers['X-Waiter-Pin'] = waiterPinToUse
+      if (adminTokenToUse) {
+        headers['Authorization'] = `Bearer ${adminTokenToUse}`
+      } else if (waiterTokenToUse) {
+        headers['Authorization'] = `Bearer ${waiterTokenToUse}`
       }
 
       const res = await fetchWithTimeout(`${apiBase(resolved)}/state`, {
@@ -988,8 +1400,12 @@ class CloudRealtimeStore implements RealtimeRepository {
         headers,
       })
 
-      if (res.status === 401 && waiterPinToUse) {
-        this.clearWaiterSession(resolved)
+      if (res.status === 401 && (adminTokenToUse || waiterTokenToUse)) {
+        if (adminTokenToUse) {
+          this.clearAdminToken(resolved)
+        } else if (waiterTokenToUse) {
+          this.clearWaiterSession(resolved)
+        }
         return { state: this.getState(resolved), connected: false, unauthorized: true }
       }
 
@@ -1019,7 +1435,7 @@ class CloudRealtimeStore implements RealtimeRepository {
       if (raw) {
         const parsed: unknown = JSON.parse(raw)
         if (isValidState(parsed)) {
-          return parsed
+          return normalizeRuntimeState(resolved, parsed)
         }
       }
     } catch {
@@ -1047,8 +1463,9 @@ class CloudRealtimeStore implements RealtimeRepository {
     const onStorage = (e: StorageEvent) => {
       if (e.key !== storageKey(resolved) || !e.newValue) return
       try {
-        const next: unknown = JSON.parse(e.newValue)
-        if (!isValidState(next)) return
+        const parsed: unknown = JSON.parse(e.newValue)
+        if (!isValidState(parsed)) return
+        const next = normalizeRuntimeState(resolved, parsed)
         const newestAlert = next.alerts[0]
         const unseen =
           newestAlert &&
@@ -1078,7 +1495,8 @@ class CloudRealtimeStore implements RealtimeRepository {
     tableNumber: number,
     items: CartItem[],
     customerName?: string,
-    idempotencyKey?: string
+    idempotencyKey?: string,
+    geo?: GeoCoords
   ): Promise<OrderSubmitResult> {
     const resolved = resolveTenant(tenantId).id
     const clubSession = this.getStoredClubSession(resolved)
@@ -1115,6 +1533,7 @@ class CloudRealtimeStore implements RealtimeRepository {
           ...(clubSession?.sessionToken
             ? { clubSessionToken: clubSession.sessionToken }
             : {}),
+          ...(geo ? { geo } : {}),
         }),
       })
 
@@ -1132,6 +1551,10 @@ class CloudRealtimeStore implements RealtimeRepository {
         member?: ClubMember
         state?: TenantRuntimeState
         duplicate?: boolean
+        code?: 'OUT_OF_GEOFENCE' | 'OUT_OF_STOCK'
+        distanceMeters?: number
+        radiusMeters?: number
+        outOfStockItemIds?: string[]
         error?: string
       }
 
@@ -1139,6 +1562,10 @@ class CloudRealtimeStore implements RealtimeRepository {
         return {
           ok: false,
           duplicate: payload.duplicate || res.status === 409,
+          code: payload.code,
+          distanceMeters: payload.distanceMeters,
+          radiusMeters: payload.radiusMeters,
+          outOfStockItemIds: payload.outOfStockItemIds,
           error:
             payload.error ||
             'No se pudo enviar tu pedido. Tu carrito sigue guardado: revisá e intentá nuevamente.',
@@ -1179,17 +1606,24 @@ class CloudRealtimeStore implements RealtimeRepository {
     }
   }
 
-  async callWaiter(tenantId: string, tableNumber: number): Promise<SalonActionResult> {
+  async callWaiter(
+    tenantId: string,
+    tableNumber: number,
+    geo?: GeoCoords
+  ): Promise<SalonActionResult> {
     const resolved = resolveTenant(tenantId).id
     const res = await this.runCloudMutation(
       resolved,
       `/salon/${tableNumber}/call-waiter`,
       'POST',
-      {}
+      { ...(geo ? { geo } : {}) }
     )
     if (!res.ok) {
       return {
         ok: false,
+        code: res.code,
+        distanceMeters: res.distanceMeters,
+        radiusMeters: res.radiusMeters,
         error: res.error || 'No pudimos avisar al mozo. Revisá tu señal e intentá de nuevo.',
       }
     }
@@ -1199,18 +1633,22 @@ class CloudRealtimeStore implements RealtimeRepository {
   async requestBill(
     tenantId: string,
     tableNumber: number,
-    paymentMethod: PaymentMethod
+    paymentMethod: PaymentMethod,
+    geo?: GeoCoords
   ): Promise<SalonActionResult> {
     const resolved = resolveTenant(tenantId).id
     const res = await this.runCloudMutation(
       resolved,
       `/salon/${tableNumber}/request-bill`,
       'POST',
-      { paymentMethod }
+      { paymentMethod, ...(geo ? { geo } : {}) }
     )
     if (!res.ok) {
       return {
         ok: false,
+        code: res.code,
+        distanceMeters: res.distanceMeters,
+        radiusMeters: res.radiusMeters,
         error: res.error || 'No pudimos solicitar la cuenta. Revisá tu señal e intentá de nuevo.',
       }
     }
@@ -1283,16 +1721,28 @@ class CloudRealtimeStore implements RealtimeRepository {
     return res.ok
   }
 
-  async closeTable(tenantId: string, tableNumber: number): Promise<boolean> {
+  async closeTable(
+    tenantId: string,
+    tableNumber: number,
+    paymentMethod?: PaymentMethod
+  ): Promise<boolean> {
     const resolved = resolveTenant(tenantId).id
     const state = this.getState(resolved)
     const table = state.tables[tableNumber]
     if (!table) return false
 
     const now = new Date().toISOString()
+    const resolvedMethod: PaymentMethod =
+      paymentMethod ?? table.paymentMethod ?? 'efectivo'
     const nextOrders = state.orders.map((ord) =>
-      ord.tableNumber === tableNumber && ord.status !== 'delivered'
-        ? { ...ord, status: 'delivered' as OrderStatus, updatedAt: now }
+      ord.tableNumber === tableNumber && !ord.isClosed
+        ? {
+            ...ord,
+            status: 'delivered' as OrderStatus,
+            isClosed: true,
+            paymentMethod: paymentMethod ?? ord.paymentMethod ?? resolvedMethod,
+            updatedAt: now,
+          }
         : ord
     )
 
@@ -1316,12 +1766,9 @@ class CloudRealtimeStore implements RealtimeRepository {
 
     const res = await this.runCloudMutation(
       resolved,
-      `/tables/${tableNumber}`,
-      'PATCH',
-      {
-        action: 'close_table',
-        status: 'free',
-      },
+      `/tables/${tableNumber}/close`,
+      'POST',
+      { ...(paymentMethod ? { paymentMethod } : {}) },
       { requireAdmin: true }
     )
     return res.ok
@@ -1447,19 +1894,34 @@ class CloudRealtimeStore implements RealtimeRepository {
     const resolved = resolveTenant(tenantId).id
     if (typeof window === 'undefined') return null
     try {
-      const raw = window.sessionStorage.getItem(`${WAITER_SESSION_PREFIX}${resolved}`)
+      const key = `${WAITER_SESSION_PREFIX}${resolved}`
+      const raw = window.sessionStorage.getItem(key)
       if (!raw) return null
-      const parsed = JSON.parse(raw) as WaiterSession
+      const parsed = JSON.parse(raw) as Partial<WaiterSession>
       if (
         parsed &&
         parsed.waiter &&
         typeof parsed.waiter.id === 'string' &&
         typeof parsed.waiter.name === 'string' &&
-        typeof parsed.pin === 'string' &&
-        /^\d{4}$/.test(parsed.pin)
+        typeof parsed.token === 'string' &&
+        parsed.token.trim().includes('.')
       ) {
-        return parsed
+        if (
+          typeof parsed.expiresAt === 'string' &&
+          Number.isFinite(Date.parse(parsed.expiresAt)) &&
+          Date.parse(parsed.expiresAt) <= Date.now()
+        ) {
+          window.sessionStorage.removeItem(key)
+          return null
+        }
+        return {
+          waiter: parsed.waiter,
+          token: parsed.token.trim(),
+          expiresAt: parsed.expiresAt,
+        }
       }
+      // Descartar sesiones legacy (sin token Bearer) para solicitar nuevo ingreso
+      window.sessionStorage.removeItem(key)
       return null
     } catch {
       return null
@@ -1509,13 +1971,19 @@ class CloudRealtimeStore implements RealtimeRepository {
 
       if (isJsonResponse(res)) {
         const payload = (await res.json()) as WaiterAuthResult
-        if (res.ok && payload.ok && payload.waiter) {
+        if (res.ok && payload.ok && payload.waiter && payload.token) {
           this.syncMode = 'cloud'
           this.saveWaiterSession(resolved, {
             waiter: payload.waiter,
-            pin: trimmed,
+            token: payload.token,
+            expiresAt: payload.expiresAt,
           })
-          return { ok: true, waiter: payload.waiter }
+          return {
+            ok: true,
+            waiter: payload.waiter,
+            token: payload.token,
+            expiresAt: payload.expiresAt,
+          }
         }
         return {
           ok: false,
@@ -1541,9 +2009,9 @@ class CloudRealtimeStore implements RealtimeRepository {
     tenantId: string
   ): Promise<{ ok: boolean; waiters: WaiterProfile[]; error?: string }> {
     const resolved = resolveTenant(tenantId).id
-    const pin = this.getStoredAdminPin(resolved)
-    if (!pin || typeof fetch === 'undefined') {
-      return { ok: false, waiters: [], error: 'PIN de administrador requerido.' }
+    const token = this.getStoredAdminToken(resolved)
+    if (!token || typeof fetch === 'undefined') {
+      return { ok: false, waiters: [], error: 'Sesión de administrador requerida.' }
     }
 
     try {
@@ -1552,9 +2020,12 @@ class CloudRealtimeStore implements RealtimeRepository {
         cache: 'no-store',
         headers: {
           Accept: 'application/json',
-          'X-Admin-Pin': pin,
+          Authorization: `Bearer ${token}`,
         },
       })
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
       if (!isJsonResponse(res)) {
         return { ok: false, waiters: [], error: 'No se pudo consultar el equipo.' }
       }
@@ -1585,9 +2056,9 @@ class CloudRealtimeStore implements RealtimeRepository {
     payload: { name: string; pin: string }
   ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }> {
     const resolved = resolveTenant(tenantId).id
-    const adminPin = this.getStoredAdminPin(resolved)
-    if (!adminPin || typeof fetch === 'undefined') {
-      return { ok: false, error: 'PIN de administrador requerido.' }
+    const adminToken = this.getStoredAdminToken(resolved)
+    if (!adminToken || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
     }
 
     try {
@@ -1595,10 +2066,13 @@ class CloudRealtimeStore implements RealtimeRepository {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Pin': adminPin,
+          Authorization: `Bearer ${adminToken}`,
         },
         body: JSON.stringify(payload),
       })
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
       if (!isJsonResponse(res)) {
         return { ok: false, error: 'No pudimos registrar el mozo.' }
       }
@@ -1626,9 +2100,9 @@ class CloudRealtimeStore implements RealtimeRepository {
     active: boolean
   ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }> {
     const resolved = resolveTenant(tenantId).id
-    const adminPin = this.getStoredAdminPin(resolved)
-    if (!adminPin || typeof fetch === 'undefined') {
-      return { ok: false, error: 'PIN de administrador requerido.' }
+    const adminToken = this.getStoredAdminToken(resolved)
+    if (!adminToken || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
     }
 
     try {
@@ -1638,11 +2112,14 @@ class CloudRealtimeStore implements RealtimeRepository {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
-            'X-Admin-Pin': adminPin,
+            Authorization: `Bearer ${adminToken}`,
           },
           body: JSON.stringify({ active }),
         }
       )
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
       if (!isJsonResponse(res)) {
         return { ok: false, error: 'No se pudo actualizar el estado del mozo.' }
       }
@@ -1666,9 +2143,9 @@ class CloudRealtimeStore implements RealtimeRepository {
     waiterId: string
   ): Promise<{ ok: boolean; waiters?: WaiterProfile[]; error?: string }> {
     const resolved = resolveTenant(tenantId).id
-    const adminPin = this.getStoredAdminPin(resolved)
-    if (!adminPin || typeof fetch === 'undefined') {
-      return { ok: false, error: 'PIN de administrador requerido.' }
+    const adminToken = this.getStoredAdminToken(resolved)
+    if (!adminToken || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Sesión de administrador requerida.' }
     }
 
     try {
@@ -1678,11 +2155,14 @@ class CloudRealtimeStore implements RealtimeRepository {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
-            'X-Admin-Pin': adminPin,
+            Authorization: `Bearer ${adminToken}`,
           },
           body: JSON.stringify({ action: 'delete' }),
         }
       )
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
       if (!isJsonResponse(res)) {
         return { ok: false, error: 'No se pudo revocar el acceso del mozo.' }
       }
@@ -1702,7 +2182,7 @@ class CloudRealtimeStore implements RealtimeRepository {
 
   async waiterAckTableAlert(
     tenantId: string,
-    waiterPin: string,
+    waiterToken: string,
     tableNumber: number
   ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }> {
     const resolved = resolveTenant(tenantId).id
@@ -1718,7 +2198,7 @@ class CloudRealtimeStore implements RealtimeRepository {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Waiter-Pin': waiterPin,
+          Authorization: `Bearer ${waiterToken}`,
         },
         body: JSON.stringify({ tableNumber }),
       })
@@ -1758,7 +2238,7 @@ class CloudRealtimeStore implements RealtimeRepository {
 
   async waiterDeliverOrder(
     tenantId: string,
-    waiterPin: string,
+    waiterToken: string,
     orderId: string
   ): Promise<{ ok: boolean; unauthorized?: boolean; error?: string }> {
     const resolved = resolveTenant(tenantId).id
@@ -1776,7 +2256,7 @@ class CloudRealtimeStore implements RealtimeRepository {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-Waiter-Pin': waiterPin,
+            Authorization: `Bearer ${waiterToken}`,
           },
           body: JSON.stringify({ status: 'delivered' }),
         }

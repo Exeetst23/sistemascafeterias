@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { Minus, Plus, X } from 'lucide-react'
+import { Ban, Minus, Plus, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { cn, formatARS } from '@/lib/utils'
@@ -38,13 +38,6 @@ function ProductModalSheet({
   const [quantity, setQuantity] = useState(1)
   const [qtyDirection, setQtyDirection] = useState<1 | -1>(1)
 
-  useEffect(() => {
-    setSelectedMap(getDefaultOptions(item))
-    setNotes('')
-    setQuantity(1)
-    setQtyDirection(1)
-  }, [item])
-
   const selectedOptions: SelectedOption[] = (item.customizationGroups ?? [])
     .map((group) => {
       const optId = selectedMap[group.id] ?? group.options[0]?.id
@@ -60,16 +53,19 @@ function ProductModalSheet({
     })
     .filter((o): o is SelectedOption => o !== null)
 
+  const isOutOfStock = item.inStock === false
   const unitPrice =
     item.price + selectedOptions.reduce((sum, o) => sum + o.priceDelta, 0)
   const lineTotal = unitPrice * quantity
 
   const handleStepQty = (delta: 1 | -1) => {
+    if (isOutOfStock) return
     setQtyDirection(delta)
     setQuantity((q) => Math.max(1, q + delta))
   }
 
   const handleConfirm = () => {
+    if (isOutOfStock) return
     const optSignature = selectedOptions.map((o) => `${o.groupId}:${o.optionId}`).join('|')
     const cleanNotes = notes.trim()
     onAddToCart({
@@ -106,7 +102,10 @@ function ProductModalSheet({
           initial={{ scale: 1.07, opacity: 0.85 }}
           animate={{ scale: 1, opacity: 1 }}
           transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-          className="size-full object-cover"
+          className={cn(
+            'size-full object-cover transition-all',
+            isOutOfStock && 'grayscale-[35%] opacity-75'
+          )}
         />
         <div
           className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/25 via-transparent to-black/15"
@@ -132,9 +131,14 @@ function ProductModalSheet({
 
       <div className="p-5 space-y-5">
         <div className="space-y-2">
-          {item.badges.length > 0 && (
+          {(isOutOfStock || (item.badges?.length ?? 0) > 0) && (
             <div className="flex flex-wrap gap-1.5">
-              {item.badges.map((badge) => (
+              {isOutOfStock && (
+                <Badge variant="bill" data-testid={`modal-out-of-stock-badge-${item.id}`}>
+                  Sin stock por hoy
+                </Badge>
+              )}
+              {(item.badges ?? []).map((badge) => (
                 <Badge
                   key={badge}
                   variant={
@@ -164,6 +168,16 @@ function ProductModalSheet({
           <p className="text-sm leading-relaxed text-muted-foreground">
             {item.description}
           </p>
+          {isOutOfStock && (
+            <div
+              role="status"
+              data-testid="product-modal-out-of-stock"
+              className="rounded-xl border border-destructive/30 bg-bill-soft px-3.5 py-2.5 flex items-center gap-2 text-xs font-semibold text-destructive"
+            >
+              <Ban className="size-4 shrink-0" />
+              <span>Sin stock por hoy · Este producto no está disponible en este momento.</span>
+            </div>
+          )}
         </div>
 
         {item.customizationGroups?.map((group) => (
@@ -183,13 +197,14 @@ function ProductModalSheet({
                   <motion.button
                     key={opt.id}
                     type="button"
-                    whileTap={{ scale: 0.98 }}
+                    disabled={isOutOfStock}
+                    whileTap={isOutOfStock ? undefined : { scale: 0.98 }}
                     transition={{ type: 'spring', stiffness: 450, damping: 30 }}
                     onClick={() =>
                       setSelectedMap((prev) => ({ ...prev, [group.id]: opt.id }))
                     }
                     className={cn(
-                      'flex min-h-11 items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-sm transition-colors cursor-pointer',
+                      'flex min-h-11 items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-sm transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed',
                       active
                         ? 'border-primary bg-primary-soft text-foreground font-medium shadow-xs'
                         : 'border-border bg-background hover:bg-subtle/60 text-foreground'
@@ -240,22 +255,29 @@ function ProductModalSheet({
             id="kitchen-notes"
             rows={2}
             value={notes}
+            disabled={isOutOfStock}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Ej: bien caliente, sin canela, poco hielo..."
-            className="w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-55 disabled:cursor-not-allowed"
           />
         </div>
 
         <div className="flex items-center gap-3 pt-2">
-          <div className="inline-flex items-center rounded-xl border border-border bg-background p-1">
+          <div
+            className={cn(
+              'inline-flex items-center rounded-xl border border-border bg-background p-1',
+              isOutOfStock && 'opacity-50'
+            )}
+          >
             <motion.button
               type="button"
-              whileTap={{ scale: 0.9 }}
+              disabled={isOutOfStock}
+              whileTap={isOutOfStock ? undefined : { scale: 0.9 }}
               transition={{ type: 'spring', stiffness: 500, damping: 30 }}
               aria-label="Restar cantidad"
               onClick={() => handleStepQty(-1)}
               className={cn(
-                'size-11 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer transition-opacity',
+                'size-11 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer transition-opacity disabled:cursor-not-allowed',
                 quantity <= 1 && 'opacity-45'
               )}
             >
@@ -277,23 +299,36 @@ function ProductModalSheet({
             </div>
             <motion.button
               type="button"
-              whileTap={{ scale: 0.9 }}
+              disabled={isOutOfStock}
+              whileTap={isOutOfStock ? undefined : { scale: 0.9 }}
               transition={{ type: 'spring', stiffness: 500, damping: 30 }}
               aria-label="Sumar cantidad"
               onClick={() => handleStepQty(1)}
-              className="size-11 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer"
+              className="size-11 rounded-lg flex items-center justify-center text-foreground hover:bg-subtle cursor-pointer disabled:cursor-not-allowed"
             >
               <Plus className="size-4" />
             </motion.button>
           </div>
 
           <motion.div
-            whileTap={{ scale: 0.96 }}
+            whileTap={isOutOfStock ? undefined : { scale: 0.96 }}
             transition={{ type: 'spring', stiffness: 450, damping: 30 }}
             className="flex-1"
           >
-            <Button onClick={handleConfirm} size="lg" className="w-full tabular-nums">
-              Agregar · {formatARS(lineTotal)}
+            <Button
+              onClick={handleConfirm}
+              size="lg"
+              disabled={isOutOfStock}
+              className="w-full tabular-nums"
+            >
+              {isOutOfStock ? (
+                <>
+                  <Ban className="size-4" />
+                  Sin stock por hoy
+                </>
+              ) : (
+                `Agregar · ${formatARS(lineTotal)}`
+              )}
             </Button>
           </motion.div>
         </div>

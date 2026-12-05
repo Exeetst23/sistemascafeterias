@@ -1,6 +1,6 @@
 import { lazy, Suspense } from 'react'
 import { MotionConfig } from 'motion/react'
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router-dom'
 import { DEFAULT_TENANT_ID } from '@/config/tenants'
 import { ClientMenuPage } from '@/pages/ClientMenuPage'
 
@@ -15,7 +15,7 @@ const WaiterDashboardPage = lazy(() =>
 function AdminRouteFallback() {
   return (
     <div className="min-h-dvh bg-background text-muted-foreground flex items-center justify-center text-sm font-medium">
-      Cargando panel de caja y salón…
+      Cargando panel de gestión…
     </div>
   )
 }
@@ -28,6 +28,12 @@ function WaiterRouteFallback() {
   )
 }
 
+function SilentAdminRedirect() {
+  const { tenantId } = useParams()
+  const targetTenant = tenantId?.trim() || DEFAULT_TENANT_ID
+  return <Navigate to={`/${encodeURIComponent(targetTenant)}`} replace />
+}
+
 export function App() {
   return (
     <MotionConfig reducedMotion="user">
@@ -38,13 +44,15 @@ export function App() {
             element={<Navigate to={`/${DEFAULT_TENANT_ID}?mesa=4`} replace />}
           />
           <Route
-            path="/:tenantId/admin"
+            path="/:tenantId/gestion"
             element={
               <Suspense fallback={<AdminRouteFallback />}>
                 <AdminDashboardPage />
               </Suspense>
             }
           />
+          <Route path="/:tenantId/admin" element={<SilentAdminRedirect />} />
+          <Route path="/:tenantId/admin/*" element={<SilentAdminRedirect />} />
           <Route
             path="/:tenantId/mozo"
             element={

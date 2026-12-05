@@ -66,6 +66,11 @@ export const TENANTS: Record<string, TenantConfig> = {
     logoUrl: '/brands/bohemia-logo.jpg',
     heroImageUrl: '/images/bohemia/salon-bohemia.webp',
     tableCount: 10,
+    location: {
+      lat: -29.14665,
+      lng: -59.64415,
+      radiusMeters: 150,
+    },
     // Paleta extraída de la identidad real de @bohemia_cafe_:
     // sillones verde botella, monograma "B" kraft tostado, sillas mostaza y paredes claras.
     theme: {
@@ -480,7 +485,7 @@ export const TENANTS: Record<string, TenantConfig> = {
 
   /*
    * Segundo comercio de demostración (escalabilidad multi-tenant en segundos).
-   * Probá abrir /origen?mesa=2 o /origen/admin para ver el cambio total de paleta OKLCH y carta.
+   * Probá abrir /origen?mesa=2 o /origen/gestion para ver el cambio total de paleta OKLCH y carta.
    */
   origen: {
     id: 'origen',
@@ -498,6 +503,11 @@ export const TENANTS: Record<string, TenantConfig> = {
     heroImageUrl:
       'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1200&q=80',
     tableCount: 8,
+    location: {
+      lat: -34.5889,
+      lng: -58.4305,
+      radiusMeters: 150,
+    },
     theme: {
       brandPrimary: 'oklch(34% 0.082 252)',
       brandPrimaryForeground: 'oklch(98% 0.005 240)',

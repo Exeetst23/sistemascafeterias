@@ -1,11 +1,26 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
-import { AlertCircle, CheckCircle2, Clock, Loader2, Minus, Plus, Send, ShoppingBag, Trash2, X } from 'lucide-react'
+import {
+  AlertCircle,
+  Ban,
+  CheckCircle2,
+  Clock,
+  Loader2,
+  MapPin,
+  MapPinOff,
+  Minus,
+  Plus,
+  RotateCcw,
+  Send,
+  ShoppingBag,
+  Trash2,
+  X,
+} from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { formatARS, formatClock } from '@/lib/utils'
-import type { CartItem, Order } from '@/types/domain'
+import { cn, formatARS, formatClock } from '@/lib/utils'
+import type { CartItem, MenuItem, Order } from '@/types/domain'
 
 interface CartDrawerProps {
   open: boolean
@@ -15,6 +30,12 @@ interface CartDrawerProps {
   defaultCustomerName?: string
   isSubmitting?: boolean
   submitError?: string | null
+  requireGeofence?: boolean
+  liveMenu?: MenuItem[]
+  outOfStockItemIds?: string[]
+  geofenceError?: string | null
+  geofenceLoading?: boolean
+  onClearGeofenceError?: () => void
   onClose: () => void
   onUpdateQty: (cartKey: string, delta: number) => void
   onRemoveItem: (cartKey: string) => void
@@ -36,6 +57,12 @@ export function CartDrawer({
   defaultCustomerName = '',
   isSubmitting = false,
   submitError = null,
+  requireGeofence = false,
+  liveMenu,
+  outOfStockItemIds = [],
+  geofenceError = null,
+  geofenceLoading = false,
+  onClearGeofenceError,
   onClose,
   onUpdateQty,
   onRemoveItem,
@@ -58,11 +85,44 @@ export function CartDrawer({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [open, onClose])
 
+  const liveMenuById = useMemo(
+    () => new Map((liveMenu ?? []).map((menuItem) => [menuItem.id, menuItem])),
+    [liveMenu]
+  )
+
+  const outOfStockIdSet = useMemo(() => {
+    const ids = new Set<string>(outOfStockItemIds)
+    liveMenuById.forEach((menuItem, id) => {
+      if (menuItem.inStock === false) {
+        ids.add(id)
+      }
+    })
+    return ids
+  }, [liveMenuById, outOfStockItemIds])
+
+  const outOfStockCartItems = useMemo(
+    () => items.filter((item) => outOfStockIdSet.has(item.menuItemId)),
+    [items, outOfStockIdSet]
+  )
+
+  const outOfStockNames = useMemo(
+    () => Array.from(new Set(outOfStockCartItems.map((i) => i.name))),
+    [outOfStockCartItems]
+  )
+
+  const hasOutOfStockItems = outOfStockCartItems.length > 0
+  const isBusy = isSubmitting || geofenceLoading
   const cartTotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0)
 
   const handleSend = () => {
-    if (items.length === 0 || isSubmitting) return
+    if (items.length === 0 || isBusy || hasOutOfStockItems) return
     onSubmitOrder(customerName.trim() || undefined)
+  }
+
+  const handleRemoveOutOfStock = () => {
+    outOfStockCartItems.forEach((item) => {
+      onRemoveItem(item.cartKey)
+    })
   }
 
   return (
@@ -139,104 +199,179 @@ export function CartDrawer({
                 </motion.div>
               ) : (
                 <div className="space-y-3">
+                  <AnimatePresence initial={false}>
+                    {hasOutOfStockItems && (
+                      <motion.div
+                        key="cart-out-of-stock-banner"
+                        data-testid="cart-out-of-stock-banner"
+                        role="alert"
+                        initial={{ opacity: 0, y: -6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -6 }}
+                        className="rounded-xl border border-destructive/35 bg-bill-soft px-3.5 py-3 space-y-2 text-xs text-destructive"
+                      >
+                        <div className="flex items-start gap-2">
+                          <Ban className="size-4 shrink-0 mt-0.5" />
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="font-semibold text-destructive">
+                              {outOfStockNames.length === 1
+                                ? `${outOfStockNames[0]} se quedó sin stock por hoy`
+                                : `Sin stock por hoy: ${outOfStockNames.join(', ')}`}
+                            </p>
+                            <p className="text-[11px] text-foreground/80">
+                              Quitalo de tu carrito para poder enviar el resto del pedido.
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="cart-remove-out-of-stock-btn"
+                          disabled={isBusy}
+                          onClick={handleRemoveOutOfStock}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-destructive/35 bg-card px-3 py-1 text-[11px] font-semibold text-destructive hover:bg-destructive hover:text-destructive-foreground transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="size-3.5" />
+                          {outOfStockCartItems.length === 1
+                            ? 'Quitar producto agotado'
+                            : 'Quitar productos agotados'}
+                        </button>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
                   <div className="relative space-y-3">
                     <AnimatePresence initial={false} mode="popLayout">
-                      {items.map((item) => (
-                        <motion.div
-                          key={item.cartKey}
-                          layout
-                          initial={{ opacity: 0, y: 12, scale: 0.97 }}
-                          animate={{ opacity: 1, y: 0, scale: 1 }}
-                          exit={{
-                            opacity: 0,
-                            x: -24,
-                            scale: 0.95,
-                            transition: { duration: 0.18, ease: [0.4, 0, 1, 1] },
-                          }}
-                          transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                          className="w-full flex gap-3 rounded-xl border border-border bg-background p-3"
-                        >
-                          <img
-                            src={item.image}
-                            alt={item.name}
-                            className="size-16 rounded-lg object-cover shrink-0 bg-subtle"
-                          />
-                          <div className="flex-1 min-w-0 space-y-1">
-                            <div className="flex items-start justify-between gap-2">
-                              <p className="text-sm font-semibold text-foreground leading-snug">
-                                {item.name}
-                              </p>
-                              <motion.button
-                                type="button"
-                                whileTap={{ scale: 0.88 }}
-                                transition={{ type: 'spring', stiffness: 500, damping: 28 }}
-                                onClick={() => onRemoveItem(item.cartKey)}
-                                disabled={isSubmitting}
-                                aria-label={`Quitar ${item.name}`}
-                                className="size-11 -mr-2.5 -mt-2.5 shrink-0 rounded-lg text-muted-foreground hover:text-destructive flex items-center justify-center cursor-pointer transition-colors disabled:opacity-40"
-                              >
-                                <Trash2 className="size-4" />
-                              </motion.button>
-                            </div>
-
-                            {item.options.length > 0 && (
-                              <p className="text-xs text-muted-foreground">
-                                {item.options.map((o) => o.optionLabel).join(', ')}
-                              </p>
+                      {items.map((item) => {
+                        const isItemOutOfStock = outOfStockIdSet.has(item.menuItemId)
+                        return (
+                          <motion.div
+                            key={item.cartKey}
+                            layout
+                            initial={{ opacity: 0, y: 12, scale: 0.97 }}
+                            animate={{ opacity: 1, y: 0, scale: 1 }}
+                            exit={{
+                              opacity: 0,
+                              x: -24,
+                              scale: 0.95,
+                              transition: { duration: 0.18, ease: [0.4, 0, 1, 1] },
+                            }}
+                            transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                            className={cn(
+                              'w-full flex gap-3 rounded-xl border p-3 transition-colors',
+                              isItemOutOfStock
+                                ? 'border-destructive/40 bg-bill-soft/45'
+                                : 'border-border bg-background'
                             )}
-
-                            {item.notes && (
-                              <p className="text-xs italic text-secondary">
-                                Nota: "{item.notes}"
-                              </p>
-                            )}
-
-                            <div className="flex items-center justify-between pt-1">
-                              <span className="text-sm font-bold tabular-nums text-primary">
-                                {formatARS(item.unitPrice * item.quantity)}
-                              </span>
-                              <div className="inline-flex items-center gap-0.5 rounded-xl border border-border bg-card p-0.5">
-                                <motion.button
-                                  type="button"
-                                  whileTap={{ scale: 0.88 }}
-                                  transition={{ type: 'spring', stiffness: 500, damping: 28 }}
-                                  aria-label="Restar unidad"
-                                  disabled={isSubmitting}
-                                  onClick={() => onUpdateQty(item.cartKey, -1)}
-                                  className="size-10 rounded-lg flex items-center justify-center hover:bg-subtle cursor-pointer disabled:opacity-40"
-                                >
-                                  <Minus className="size-4" />
-                                </motion.button>
-                                <div className="relative w-6 h-5 flex items-center justify-center overflow-hidden">
-                                  <AnimatePresence mode="popLayout" initial={false}>
-                                    <motion.span
-                                      key={item.quantity}
-                                      initial={{ opacity: 0, scale: 0.75 }}
-                                      animate={{ opacity: 1, scale: 1 }}
-                                      exit={{ opacity: 0, scale: 0.75 }}
-                                      transition={{ type: 'spring', stiffness: 520, damping: 30 }}
-                                      className="text-xs font-bold tabular-nums"
-                                    >
-                                      {item.quantity}
-                                    </motion.span>
-                                  </AnimatePresence>
+                          >
+                            <img
+                              src={item.image}
+                              alt={item.name}
+                              className={cn(
+                                'size-16 rounded-lg object-cover shrink-0 bg-subtle',
+                                isItemOutOfStock && 'opacity-65 grayscale-[35%]'
+                              )}
+                            />
+                            <div className="flex-1 min-w-0 space-y-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 space-y-1">
+                                  {isItemOutOfStock && (
+                                    <Badge variant="bill">Sin stock por hoy</Badge>
+                                  )}
+                                  <p className="text-sm font-semibold text-foreground leading-snug">
+                                    {item.name}
+                                  </p>
                                 </div>
                                 <motion.button
                                   type="button"
                                   whileTap={{ scale: 0.88 }}
                                   transition={{ type: 'spring', stiffness: 500, damping: 28 }}
-                                  aria-label="Sumar unidad"
-                                  disabled={isSubmitting}
-                                  onClick={() => onUpdateQty(item.cartKey, 1)}
-                                  className="size-10 rounded-lg flex items-center justify-center hover:bg-subtle cursor-pointer disabled:opacity-40"
+                                  onClick={() => onRemoveItem(item.cartKey)}
+                                  disabled={isBusy}
+                                  aria-label={`Quitar ${item.name}`}
+                                  className="size-11 -mr-2.5 -mt-2.5 shrink-0 rounded-lg text-muted-foreground hover:text-destructive flex items-center justify-center cursor-pointer transition-colors disabled:opacity-40"
                                 >
-                                  <Plus className="size-4" />
+                                  <Trash2 className="size-4" />
                                 </motion.button>
                               </div>
+
+                              {item.options.length > 0 && (
+                                <p className="text-xs text-muted-foreground">
+                                  {item.options.map((o) => o.optionLabel).join(', ')}
+                                </p>
+                              )}
+
+                              {item.notes && (
+                                <p className="text-xs italic text-secondary">
+                                  Nota: "{item.notes}"
+                                </p>
+                              )}
+
+                              <div className="flex items-center justify-between pt-1">
+                                <span
+                                  className={cn(
+                                    'text-sm font-bold tabular-nums',
+                                    isItemOutOfStock
+                                      ? 'text-muted-foreground line-through'
+                                      : 'text-primary'
+                                  )}
+                                >
+                                  {formatARS(item.unitPrice * item.quantity)}
+                                </span>
+                                {isItemOutOfStock ? (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => onRemoveItem(item.cartKey)}
+                                    className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-destructive/35 bg-card px-2.5 py-1 text-xs font-semibold text-destructive hover:bg-destructive hover:text-destructive-foreground transition-colors cursor-pointer disabled:opacity-40"
+                                  >
+                                    <Trash2 className="size-3.5" />
+                                    Quitar
+                                  </button>
+                                ) : (
+                                  <div className="inline-flex items-center gap-0.5 rounded-xl border border-border bg-card p-0.5">
+                                    <motion.button
+                                      type="button"
+                                      whileTap={{ scale: 0.88 }}
+                                      transition={{ type: 'spring', stiffness: 500, damping: 28 }}
+                                      aria-label="Restar unidad"
+                                      disabled={isBusy}
+                                      onClick={() => onUpdateQty(item.cartKey, -1)}
+                                      className="size-10 rounded-lg flex items-center justify-center hover:bg-subtle cursor-pointer disabled:opacity-40"
+                                    >
+                                      <Minus className="size-4" />
+                                    </motion.button>
+                                    <div className="relative w-6 h-5 flex items-center justify-center overflow-hidden">
+                                      <AnimatePresence mode="popLayout" initial={false}>
+                                        <motion.span
+                                          key={item.quantity}
+                                          initial={{ opacity: 0, scale: 0.75 }}
+                                          animate={{ opacity: 1, scale: 1 }}
+                                          exit={{ opacity: 0, scale: 0.75 }}
+                                          transition={{ type: 'spring', stiffness: 520, damping: 30 }}
+                                          className="text-xs font-bold tabular-nums"
+                                        >
+                                          {item.quantity}
+                                        </motion.span>
+                                      </AnimatePresence>
+                                    </div>
+                                    <motion.button
+                                      type="button"
+                                      whileTap={{ scale: 0.88 }}
+                                      transition={{ type: 'spring', stiffness: 500, damping: 28 }}
+                                      aria-label="Sumar unidad"
+                                      disabled={isBusy}
+                                      onClick={() => onUpdateQty(item.cartKey, 1)}
+                                      className="size-10 rounded-lg flex items-center justify-center hover:bg-subtle cursor-pointer disabled:opacity-40"
+                                    >
+                                      <Plus className="size-4" />
+                                    </motion.button>
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        </motion.div>
-                      ))}
+                          </motion.div>
+                        )
+                      })}
                     </AnimatePresence>
                   </div>
 
@@ -314,7 +449,43 @@ export function CartDrawer({
                   className="p-5 border-t border-border bg-card space-y-3 shrink-0"
                 >
                   <AnimatePresence initial={false}>
-                    {submitError && (
+                    {geofenceError && (
+                      <motion.div
+                        key="cart-geofence-error"
+                        data-testid="geofence-alert-banner"
+                        role="alert"
+                        initial={{ opacity: 0, y: -4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -4 }}
+                        className="rounded-xl border border-destructive/35 bg-bill-soft px-3.5 py-3 space-y-2 text-xs text-destructive"
+                      >
+                        <div className="flex items-start gap-2">
+                          <MapPinOff className="size-4 shrink-0 mt-0.5" />
+                          <span className="font-medium leading-relaxed">{geofenceError}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pl-6">
+                          <button
+                            type="button"
+                            disabled={isBusy || hasOutOfStockItems}
+                            onClick={handleSend}
+                            className="inline-flex min-h-8 items-center gap-1 rounded-full border border-destructive/35 bg-card px-3 py-1 text-[11px] font-semibold text-destructive hover:bg-destructive hover:text-destructive-foreground transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className="size-3" />
+                            Reintentar
+                          </button>
+                          {onClearGeofenceError && (
+                            <button
+                              type="button"
+                              onClick={onClearGeofenceError}
+                              className="inline-flex min-h-8 items-center rounded-full px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                            >
+                              Cerrar
+                            </button>
+                          )}
+                        </div>
+                      </motion.div>
+                    )}
+                    {!geofenceError && submitError && (
                       <motion.div
                         key="cart-submit-error"
                         data-testid="cart-submit-error"
@@ -335,21 +506,40 @@ export function CartDrawer({
                       {formatARS(cartTotal)}
                     </span>
                   </div>
+                  {requireGeofence && (
+                    <p
+                      data-testid="cart-geofence-hint"
+                      className="flex items-center justify-center gap-1.5 text-[11px] font-medium text-muted-foreground"
+                    >
+                      <MapPin className="size-3 shrink-0 text-primary" />
+                      <span>Validación GPS activa en mesa</span>
+                    </p>
+                  )}
                   <motion.div
-                    whileTap={isSubmitting ? undefined : { scale: 0.96 }}
+                    whileTap={isBusy || hasOutOfStockItems ? undefined : { scale: 0.96 }}
                     transition={{ type: 'spring', stiffness: 450, damping: 30 }}
                   >
                     <Button
                       data-testid="submit-order-btn"
                       onClick={handleSend}
                       size="lg"
-                      disabled={isSubmitting}
+                      disabled={isBusy || hasOutOfStockItems}
                       className="w-full"
                     >
-                      {isSubmitting ? (
+                      {geofenceLoading ? (
+                        <>
+                          <Loader2 className="size-4 animate-spin" />
+                          Verificando ubicación en mesa…
+                        </>
+                      ) : isSubmitting ? (
                         <>
                           <Loader2 className="size-4 animate-spin" />
                           Enviando pedido...
+                        </>
+                      ) : hasOutOfStockItems ? (
+                        <>
+                          <Ban className="size-4" />
+                          Quitá los productos sin stock
                         </>
                       ) : (
                         <>

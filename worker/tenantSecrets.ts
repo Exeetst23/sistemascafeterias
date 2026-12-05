@@ -1,26 +1,26 @@
 /**
  * Módulo exclusivo del Worker (nunca importado desde `src/`).
- * Centraliza los PINs administrativos por comercio con soporte para sobreescritura
- * en producción vía secreto `TENANT_ADMIN_PINS_JSON` en Cloudflare Workers.
+ * Centraliza las contraseñas iniciales administrativas por comercio (>= 6 caracteres)
+ * con soporte para sobreescritura vía secreto `TENANT_ADMIN_PASSWORDS_JSON` en Cloudflare Workers.
  */
 
-const DEFAULT_TENANT_ADMIN_PINS: Readonly<Record<string, string>> = {
-  bohemia: '2026',
-  origen: '1234',
+const DEFAULT_TENANT_ADMIN_PASSWORDS: Readonly<Record<string, string>> = {
+  bohemia: 'bohemia2026',
+  origen: 'origen2026',
 }
 
-export function resolveTenantAdminPin(
+export function resolveTenantDefaultAdminPassword(
   tenantId: string,
-  envPinsJson?: string | null
+  envPasswordsJson?: string | null
 ): string | null {
   const normalizedId = tenantId.trim().toLowerCase()
   if (!normalizedId) return null
 
-  if (typeof envPinsJson === 'string' && envPinsJson.trim().startsWith('{')) {
+  if (typeof envPasswordsJson === 'string' && envPasswordsJson.trim().startsWith('{')) {
     try {
-      const parsed = JSON.parse(envPinsJson) as Record<string, unknown>
+      const parsed = JSON.parse(envPasswordsJson) as Record<string, unknown>
       const override = parsed[normalizedId]
-      if (typeof override === 'string' && override.trim().length >= 4) {
+      if (typeof override === 'string' && override.trim().length >= 6) {
         return override.trim()
       }
     } catch {
@@ -28,5 +28,8 @@ export function resolveTenantAdminPin(
     }
   }
 
-  return DEFAULT_TENANT_ADMIN_PINS[normalizedId] ?? null
+  return DEFAULT_TENANT_ADMIN_PASSWORDS[normalizedId] ?? null
 }
+
+/** Alias de compatibilidad hacia `resolveTenantDefaultAdminPassword`. */
+export const resolveTenantAdminPin = resolveTenantDefaultAdminPassword

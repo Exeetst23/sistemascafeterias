@@ -114,9 +114,13 @@ export function WaiterLockScreen({
         const result = await realtimeStore.authenticateWaiterPin(tenant.id, candidate)
         if (!mountedRef.current) return
 
-        if (result.ok && result.waiter) {
+        if (result.ok && result.waiter && result.token) {
           unlockAudioContext()
-          onUnlocked({ waiter: result.waiter, pin: candidate })
+          onUnlocked({
+            waiter: result.waiter,
+            token: result.token,
+            expiresAt: result.expiresAt,
+          })
           return
         }
 

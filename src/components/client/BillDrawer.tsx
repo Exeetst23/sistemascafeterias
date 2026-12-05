@@ -8,6 +8,8 @@ import {
   Copy,
   CreditCard,
   Loader2,
+  MapPin,
+  MapPinOff,
   Minus,
   Pencil,
   Plus,
@@ -30,7 +32,13 @@ interface BillDrawerProps {
   alreadyRequested: boolean
   activePaymentMethod?: PaymentMethod
   isSubmitting?: boolean
+  isRequestingBill?: boolean
   submitError?: string | null
+  billError?: string | null
+  requireGeofence?: boolean
+  geofenceLoading?: boolean
+  isGeofenceError?: boolean
+  onClearError?: () => void
   onClose: () => void
   onRequestBill: (method: PaymentMethod) => void
 }
@@ -132,10 +140,19 @@ export function BillDrawer({
   alreadyRequested,
   activePaymentMethod,
   isSubmitting = false,
+  isRequestingBill,
   submitError = null,
+  billError,
+  requireGeofence = false,
+  geofenceLoading = false,
+  isGeofenceError = false,
+  onClearError,
   onClose,
   onRequestBill,
 }: BillDrawerProps) {
+  const effectiveSubmitting = Boolean(isRequestingBill ?? isSubmitting)
+  const effectiveBusy = effectiveSubmitting || geofenceLoading
+  const effectiveError = billError ?? submitError ?? null
   const [activeTab, setActiveTab] = useState<BillTab>('pay')
   const [selected, setSelected] = useState<PaymentMethod>(
     activePaymentMethod ?? 'transferencia'
@@ -653,27 +670,71 @@ export function BillDrawer({
                       </LayoutGroup>
                     </div>
 
-                    {submitError && (
+                    {effectiveError && (
                       <div
                         role="alert"
-                        className="rounded-xl border border-destructive/35 bg-bill-soft px-3.5 py-2.5 flex items-start gap-2 text-xs font-medium text-destructive"
+                        data-testid={isGeofenceError ? 'geofence-alert-banner' : 'bill-submit-error'}
+                        className="rounded-xl border border-destructive/35 bg-bill-soft px-3.5 py-3 space-y-2 text-xs font-medium text-destructive"
                       >
-                        <AlertCircle className="size-4 shrink-0 mt-0.5" />
-                        <span>{submitError}</span>
+                        <div className="flex items-start gap-2">
+                          {isGeofenceError ? (
+                            <MapPinOff className="size-4 shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                          )}
+                          <span className="leading-relaxed">{effectiveError}</span>
+                        </div>
+                        {isGeofenceError && (
+                          <div className="flex flex-wrap items-center gap-2 pl-6">
+                            <button
+                              type="button"
+                              disabled={effectiveBusy}
+                              onClick={() => onRequestBill(selected)}
+                              className="inline-flex min-h-8 items-center gap-1 rounded-full border border-destructive/35 bg-card px-3 py-1 text-[11px] font-semibold text-destructive hover:bg-destructive hover:text-destructive-foreground transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="size-3" />
+                              Reintentar
+                            </button>
+                            {onClearError && (
+                              <button
+                                type="button"
+                                onClick={onClearError}
+                                className="inline-flex min-h-8 items-center rounded-full px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                              >
+                                Cerrar
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
 
+                    {requireGeofence && (
+                      <p
+                        data-testid="bill-geofence-hint"
+                        className="flex items-center justify-center gap-1.5 text-[11px] font-medium text-muted-foreground"
+                      >
+                        <MapPin className="size-3 shrink-0 text-primary" />
+                        <span>Validación GPS activa en mesa</span>
+                      </p>
+                    )}
+
                     <motion.div
-                      whileTap={isSubmitting ? undefined : { scale: 0.96 }}
+                      whileTap={effectiveBusy ? undefined : { scale: 0.96 }}
                       transition={{ type: 'spring', stiffness: 450, damping: 30 }}
                     >
                       <Button
                         size="lg"
-                        disabled={isSubmitting}
+                        disabled={effectiveBusy}
                         className="w-full"
                         onClick={() => onRequestBill(selected)}
                       >
-                        {isSubmitting ? (
+                        {geofenceLoading ? (
+                          <>
+                            <Loader2 className="size-4 animate-spin" />
+                            Verificando ubicación en mesa…
+                          </>
+                        ) : effectiveSubmitting ? (
                           <>
                             <Loader2 className="size-4 animate-spin" />
                             Avisando a caja...

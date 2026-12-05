@@ -1,9 +1,14 @@
 import { getTenantExact } from '../src/config/tenants'
-import { resolveTenantAdminPin } from './tenantSecrets'
+import { resolveTenantDefaultAdminPassword } from './tenantSecrets'
 import type {
   CartItem,
   ClubMember,
+  CustomizationGroup,
+  GeoCoords,
+  ItemBadge,
   LiveAlert,
+  MenuCategoryId,
+  MenuItem,
   Order,
   OrderStatus,
   PaymentMethod,
@@ -11,6 +16,7 @@ import type {
   TableState,
   TableStatus,
   TenantConfig,
+  TenantPublicSettings,
   TenantRuntimeState,
   WaiterProfile,
   WaiterSummary,
@@ -35,8 +41,35 @@ interface OrderRow {
   status: OrderStatus
   customer_name: string | null
   handled_by_waiter: string | null
+  payment_method: PaymentMethod | null
   is_closed: number
   created_at: string
+  updated_at: string
+}
+
+interface MenuItemRow {
+  id: string
+  tenant_id: string
+  category: string
+  name: string
+  description: string
+  price: number
+  image_url: string
+  in_stock: number
+  sort_order: number
+  customization_groups_json: string | null
+  badges_json: string | null
+  tags_json: string | null
+  popular_score: number
+  prep_minutes: number
+  updated_at: string
+}
+
+interface TenantSettingsRow {
+  tenant_id: string
+  admin_password_hash: string
+  admin_salt: string
+  require_geofence: number
   updated_at: string
 }
 
@@ -113,7 +146,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Content-Type, X-Admin-Pin, X-Waiter-Pin, X-Club-Session, X-Idempotency-Key',
+    'Content-Type, Authorization, X-Club-Session, X-Idempotency-Key',
   'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -122,22 +155,33 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 const VALID_ORDER_STATUSES = new Set<OrderStatus>(['new', 'preparing', 'ready', 'delivered'])
 const VALID_PAYMENT_METHODS = new Set<PaymentMethod>(['efectivo', 'transferencia', 'tarjeta'])
+const VALID_MENU_CATEGORIES = new Set<MenuCategoryId>(['cafeteria', 'jugos', 'dulce', 'salado'])
+const VALID_ITEM_BADGES = new Set<ItemBadge>(['Recomendado', 'Sin TACC', 'Veggie'])
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const WAITER_PIN_REGEX = /^\d{4}$/
+const SAFE_DATA_IMAGE_REGEX = /^data:image\/(webp|jpeg|jpg|png|avif);base64,[A-Za-z0-9+/=\s]+$/i
 
-// Reglas de seguridad y rate limiting
+// Reglas de seguridad, criptografía y rate limiting
+const PBKDF2_ITERATIONS = 100_000
+const PBKDF2_HASH_BYTES = 32
+const AUTH_TOKEN_TTL_SECONDS = 12 * 3600 // 12 horas (43200 s)
+const DEFAULT_AUTH_HMAC_SECRET = 'bohemia-saas-hmac-fallback-v1'
+const EARTH_RADIUS_METERS = 6_371_000
+const MAX_MENU_IMAGE_LENGTH = 180_000
+
 const OTP_EXPIRY_MINUTES = 10
 const OTP_SEND_WINDOW_MS = 10 * 60_000
-const OTP_SEND_MAX_PER_WINDOW = 3
+const OTP_SEND_MAX_PER_EMAIL = 3
+const OTP_SEND_MAX_PER_IP = 15
 const OTP_MAX_VERIFY_ATTEMPTS = 5
 
-const ADMIN_PIN_WINDOW_MS = 15 * 60_000
-const ADMIN_PIN_MAX_FAILURES = 5
-const ADMIN_PIN_LOCKOUT_MS = 5 * 60_000
+const ADMIN_LOGIN_WINDOW_MS = 15 * 60_000
+const ADMIN_LOGIN_MAX_FAILURES = 5
+const ADMIN_LOGIN_LOCKOUT_MS = 15 * 60_000
 
 const WAITER_PIN_WINDOW_MS = 15 * 60_000
 const WAITER_PIN_MAX_FAILURES = 5
-const WAITER_PIN_LOCKOUT_MS = 5 * 60_000
+const WAITER_PIN_LOCKOUT_MS = 15 * 60_000
 
 const ORDER_DUPLICATE_WINDOW_MS = 3_000
 const REDEEM_DUPLICATE_WINDOW_MS = 5_000
@@ -176,7 +220,9 @@ function errorResponse(
   return jsonResponse({ ok: false, error: message, ...(extra ?? {}) }, status, extraHeaders)
 }
 
-function unauthorizedAdminResponse(message = 'PIN de administrador requerido'): Response {
+function unauthorizedAdminResponse(
+  message = 'Sesión de administrador requerida o expirada.'
+): Response {
   return jsonResponse({ ok: false, error: message }, 401)
 }
 
@@ -245,31 +291,476 @@ async function timingSafeEqualString(provided: string, expected: string): Promis
 type WorkerEnv = Env & {
   APPS_SCRIPT_MAIL_SECRET?: string
   TENANT_ADMIN_PINS_JSON?: string
+  AUTH_HMAC_SECRET?: string
+  TENANT_ADMIN_PASSWORDS_JSON?: string
+  ALLOW_OTP_DEMO_FALLBACK?: string
 }
 
-function getExpectedAdminPin(tenant: TenantConfig, env: WorkerEnv): string | null {
-  const envPins =
-    typeof env.TENANT_ADMIN_PINS_JSON === 'string' ? env.TENANT_ADMIN_PINS_JSON : undefined
-  return resolveTenantAdminPin(tenant.id, envPins)
+interface AdminTokenPayload {
+  sub: 'admin'
+  tenantId: string
+  role: 'admin'
+  iat: number
+  exp: number
+  pwdVer: string
 }
 
-async function verifyAdminPinValue(
-  provided: string | null | undefined,
-  expectedPin: string | null
+interface WaiterTokenPayload {
+  sub: string
+  tenantId: string
+  role: 'waiter'
+  waiterName: string
+  iat: number
+  exp: number
+}
+
+function getHmacSecret(env: WorkerEnv): string {
+  const configured = typeof env.AUTH_HMAC_SECRET === 'string' ? env.AUTH_HMAC_SECRET.trim() : ''
+  return configured.length > 0 ? configured : DEFAULT_AUTH_HMAC_SECRET
+}
+
+function generateHexSalt(byteLength = 16): string {
+  const bytes = new Uint8Array(byteLength)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function base64UrlToBytes(input: string): Uint8Array | null {
+  if (!input || !/^[A-Za-z0-9_-]+$/.test(input)) return null
+  const padLen = (4 - (input.length % 4)) % 4
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen)
+  try {
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return bytes
+  } catch {
+    return null
+  }
+}
+
+async function hashPasswordPbkdf2(password: string, saltHex: string): Promise<string> {
+  const encoder = new TextEncoder()
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  )
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: encoder.encode(saltHex),
+      iterations: PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    PBKDF2_HASH_BYTES * 8
+  )
+  return Array.from(new Uint8Array(derived), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function verifyPasswordPbkdf2(
+  providedPassword: string,
+  saltHex: string,
+  expectedHashHex: string
 ): Promise<boolean> {
-  if (!expectedPin || typeof provided !== 'string') return false
-  const trimmed = provided.trim()
-  if (trimmed.length === 0) return false
-  return timingSafeEqualString(trimmed, expectedPin)
+  if (!providedPassword || !saltHex || !expectedHashHex) return false
+  const computed = await hashPasswordPbkdf2(providedPassword, saltHex)
+  return timingSafeEqualString(computed, expectedHashHex)
 }
 
-async function checkAdminPinLockout(
+async function importHmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  )
+}
+
+async function signAuthToken(
+  payload: AdminTokenPayload | WaiterTokenPayload,
+  secret: string
+): Promise<string> {
+  const encoder = new TextEncoder()
+  const payloadB64 = bytesToBase64Url(encoder.encode(JSON.stringify(payload)))
+  const key = await importHmacKey(secret)
+  const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(payloadB64))
+  const sigB64 = bytesToBase64Url(new Uint8Array(signatureBuffer))
+  return `${payloadB64}.${sigB64}`
+}
+
+async function verifyAndDecodeAuthToken(
+  token: string,
+  secret: string
+): Promise<Record<string, unknown> | null> {
+  const parts = token.split('.')
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null
+  const [payloadB64, sigB64] = parts
+  const sigBytes = base64UrlToBytes(sigB64)
+  if (!sigBytes || sigBytes.length !== 32) return null
+
+  const key = await importHmacKey(secret)
+  const sigCopy = new Uint8Array(sigBytes)
+  const validSig = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigCopy,
+    new TextEncoder().encode(payloadB64)
+  )
+  if (!validSig) return null
+
+  const payloadBytes = base64UrlToBytes(payloadB64)
+  if (!payloadBytes) return null
+
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(payloadBytes))
+    if (!parsed || typeof parsed !== 'object') return null
+    const record = parsed as Record<string, unknown>
+    const exp = record.exp
+    if (typeof exp !== 'number' || !Number.isFinite(exp)) return null
+    if (exp <= Math.floor(Date.now() / 1000)) return null
+    return record
+  } catch {
+    return null
+  }
+}
+
+async function issueAdminToken(
+  tenantId: string,
+  adminPasswordHash: string,
+  env: WorkerEnv
+): Promise<{ token: string; expiresAt: string }> {
+  const iat = Math.floor(Date.now() / 1000)
+  const exp = iat + AUTH_TOKEN_TTL_SECONDS
+  const payload: AdminTokenPayload = {
+    sub: 'admin',
+    tenantId,
+    role: 'admin',
+    iat,
+    exp,
+    pwdVer: adminPasswordHash.slice(0, 12),
+  }
+  const token = await signAuthToken(payload, getHmacSecret(env))
+  return { token, expiresAt: new Date(exp * 1000).toISOString() }
+}
+
+async function issueWaiterToken(
+  tenantId: string,
+  waiter: WaiterSummary,
+  env: WorkerEnv
+): Promise<{ token: string; expiresAt: string }> {
+  const iat = Math.floor(Date.now() / 1000)
+  const exp = iat + AUTH_TOKEN_TTL_SECONDS
+  const payload: WaiterTokenPayload = {
+    sub: waiter.id,
+    tenantId,
+    role: 'waiter',
+    waiterName: waiter.name,
+    iat,
+    exp,
+  }
+  const token = await signAuthToken(payload, getHmacSecret(env))
+  return { token, expiresAt: new Date(exp * 1000).toISOString() }
+}
+
+function extractBearerToken(request: Request): string | null {
+  const raw = request.headers.get('Authorization')?.trim()
+  if (!raw) return null
+  const match = /^Bearer\s+(.+)$/i.exec(raw)
+  return match && match[1].trim().length > 0 ? match[1].trim() : null
+}
+
+function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180
+  const dLat = toRad(lat2 - lat1)
+  const dLng = toRad(lng2 - lng1)
+  const sinLat = Math.sin(dLat / 2)
+  const sinLng = Math.sin(dLng / 2)
+  const a =
+    sinLat * sinLat +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * sinLng * sinLng
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
+  return EARTH_RADIUS_METERS * c
+}
+
+function parseGeoCoords(raw: unknown): GeoCoords | null {
+  if (!raw || typeof raw !== 'object') return null
+  const candidate = raw as { lat?: unknown; lng?: unknown; accuracy?: unknown }
+  if (
+    typeof candidate.lat !== 'number' ||
+    typeof candidate.lng !== 'number' ||
+    !Number.isFinite(candidate.lat) ||
+    !Number.isFinite(candidate.lng) ||
+    candidate.lat < -90 ||
+    candidate.lat > 90 ||
+    candidate.lng < -180 ||
+    candidate.lng > 180
+  ) {
+    return null
+  }
+  const accuracy =
+    typeof candidate.accuracy === 'number' &&
+    Number.isFinite(candidate.accuracy) &&
+    candidate.accuracy >= 0
+      ? candidate.accuracy
+      : undefined
+  return { lat: candidate.lat, lng: candidate.lng, ...(accuracy !== undefined ? { accuracy } : {}) }
+}
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
+  if (!raw) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed) ? (parsed as T[]) : []
+  } catch {
+    return []
+  }
+}
+
+function mapMenuItemRow(row: MenuItemRow): MenuItem {
+  const customizationGroups = parseJsonArray<CustomizationGroup>(row.customization_groups_json)
+  const badges = parseJsonArray<ItemBadge>(row.badges_json).filter((b) =>
+    VALID_ITEM_BADGES.has(b)
+  )
+  const tags = parseJsonArray<string>(row.tags_json).filter((t) => typeof t === 'string')
+  const category: MenuCategoryId = VALID_MENU_CATEGORIES.has(row.category as MenuCategoryId)
+    ? (row.category as MenuCategoryId)
+    : 'cafeteria'
+  return {
+    id: row.id,
+    name: row.name,
+    category,
+    price: Number(row.price),
+    description: row.description ?? '',
+    image: row.image_url ?? '',
+    badges,
+    popularScore: Number(row.popular_score ?? 75),
+    prepMinutes: Number(row.prep_minutes ?? 5),
+    ...(customizationGroups.length > 0 ? { customizationGroups } : {}),
+    tags,
+    inStock: Number(row.in_stock) === 1,
+    sortOrder: Number(row.sort_order ?? 0),
+  }
+}
+
+function mapTenantSettingsToPublic(
+  row: TenantSettingsRow,
+  tenant: TenantConfig
+): TenantPublicSettings {
+  return {
+    requireGeofence: Number(row.require_geofence) === 1,
+    location: tenant.location,
+    updatedAt: row.updated_at,
+  }
+}
+
+async function ensureTenantCatalogAndSettings(
+  db: D1Database,
+  tenant: TenantConfig,
+  env: WorkerEnv
+): Promise<TenantSettingsRow> {
+  const [menuCountRes, settingsRes] = await db.batch([
+    db.prepare('SELECT COUNT(*) AS cnt FROM menu_items WHERE tenant_id = ?').bind(tenant.id),
+    db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ? LIMIT 1').bind(tenant.id),
+  ])
+
+  const menuCountRow = (menuCountRes?.results?.[0] as { cnt?: number } | undefined) ?? undefined
+  const menuCount = Number(menuCountRow?.cnt ?? 0)
+  let settingsRow = (settingsRes?.results?.[0] as TenantSettingsRow | undefined) ?? undefined
+  const now = new Date().toISOString()
+
+  const seedStatements: D1PreparedStatement[] = []
+
+  if (menuCount === 0 && tenant.menu.length > 0) {
+    tenant.menu.forEach((item, idx) => {
+      seedStatements.push(
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO menu_items
+              (id, tenant_id, category, name, description, price, image_url, in_stock, sort_order,
+               customization_groups_json, badges_json, tags_json, popular_score, prep_minutes, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            item.id,
+            tenant.id,
+            item.category,
+            item.name,
+            item.description ?? '',
+            Math.round(item.price),
+            item.image ?? '',
+            idx * 10,
+            item.customizationGroups && item.customizationGroups.length > 0
+              ? JSON.stringify(item.customizationGroups)
+              : null,
+            JSON.stringify(item.badges ?? []),
+            JSON.stringify(item.tags ?? []),
+            Math.round(item.popularScore ?? 75),
+            Math.round(item.prepMinutes ?? 5),
+            now
+          )
+      )
+    })
+  }
+
+  let insertedSettings = false
+  if (!settingsRow) {
+    const defaultPwd =
+      resolveTenantDefaultAdminPassword(
+        tenant.id,
+        typeof env.TENANT_ADMIN_PASSWORDS_JSON === 'string'
+          ? env.TENANT_ADMIN_PASSWORDS_JSON
+          : undefined
+      ) ?? `${tenant.id}2026`
+    const salt = generateHexSalt(16)
+    const hash = await hashPasswordPbkdf2(defaultPwd, salt)
+    seedStatements.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO tenant_settings
+            (tenant_id, admin_password_hash, admin_salt, require_geofence, updated_at)
+           VALUES (?, ?, ?, 0, ?)`
+        )
+        .bind(tenant.id, hash, salt, now)
+    )
+    insertedSettings = true
+  }
+
+  if (seedStatements.length > 0) {
+    await db.batch(seedStatements)
+  }
+
+  if (insertedSettings || !settingsRow) {
+    const freshRow = await db
+      .prepare('SELECT * FROM tenant_settings WHERE tenant_id = ? LIMIT 1')
+      .bind(tenant.id)
+      .first<TenantSettingsRow>()
+    if (!freshRow) {
+      throw new Error(`No se pudo inicializar tenant_settings para ${tenant.id}`)
+    }
+    settingsRow = freshRow
+  }
+
+  return settingsRow
+}
+
+async function loadTenantMenuItems(db: D1Database, tenantId: string): Promise<MenuItem[]> {
+  const res = await db
+    .prepare('SELECT * FROM menu_items WHERE tenant_id = ? ORDER BY sort_order ASC, name ASC')
+    .bind(tenantId)
+    .all<MenuItemRow>()
+  return (res.results ?? []).map(mapMenuItemRow)
+}
+
+function validateMenuImageUrl(
+  raw: unknown
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: '' }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'La imagen debe ser una URL o Data URL válida.' }
+  }
+  const trimmed = raw.trim()
+  if (trimmed === '') return { ok: true, value: '' }
+  if (trimmed.length > MAX_MENU_IMAGE_LENGTH) {
+    return {
+      ok: false,
+      error: `La imagen excede el tamaño máximo permitido (${MAX_MENU_IMAGE_LENGTH} caracteres).`,
+    }
+  }
+  if (
+    trimmed.startsWith('/images/') ||
+    trimmed.startsWith('/brands/') ||
+    /^https?:\/\/\S+$/i.test(trimmed) ||
+    SAFE_DATA_IMAGE_REGEX.test(trimmed)
+  ) {
+    return { ok: true, value: trimmed }
+  }
+  return {
+    ok: false,
+    error: 'URL de imagen inválida. Permitidos: /images/..., https://..., http://... o WebP/JPG/PNG en base64.',
+  }
+}
+
+function sanitizeCustomizationGroups(
+  raw: unknown
+): { ok: true; value: CustomizationGroup[] } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: [] }
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: 'customizationGroups debe ser una lista.' }
+  }
+  const cleaned: CustomizationGroup[] = []
+  for (const rawGroup of raw.slice(0, 12)) {
+    if (!rawGroup || typeof rawGroup !== 'object') {
+      return { ok: false, error: 'Grupo de personalización inválido.' }
+    }
+    const g = rawGroup as Partial<CustomizationGroup>
+    const id = typeof g.id === 'string' ? g.id.trim().slice(0, 48) : ''
+    const label = typeof g.label === 'string' ? g.label.trim().slice(0, 80) : ''
+    if (!id || !label || !Array.isArray(g.options) || g.options.length === 0) {
+      return { ok: false, error: 'Cada grupo de personalización requiere id, label y al menos una opción.' }
+    }
+    const opts: CustomizationGroup['options'] = []
+    for (const rawOpt of g.options.slice(0, 20)) {
+      if (!rawOpt || typeof rawOpt !== 'object') {
+        return { ok: false, error: 'Opción de personalización inválida.' }
+      }
+      const optId = typeof rawOpt.id === 'string' ? rawOpt.id.trim().slice(0, 48) : ''
+      const optLabel = typeof rawOpt.label === 'string' ? rawOpt.label.trim().slice(0, 80) : ''
+      const delta = typeof rawOpt.priceDelta === 'number' ? Math.round(rawOpt.priceDelta) : Number.NaN
+      if (!optId || !optLabel || !Number.isInteger(delta) || delta < 0 || delta > 1_000_000) {
+        return { ok: false, error: `Opción inválida en el grupo "${label}".` }
+      }
+      opts.push({ id: optId, label: optLabel, priceDelta: delta })
+    }
+    cleaned.push({ id, label, required: Boolean(g.required), options: opts })
+  }
+  return { ok: true, value: cleaned }
+}
+
+function sanitizeBadges(raw: unknown): ItemBadge[] {
+  if (!Array.isArray(raw)) return []
+  const set = new Set<ItemBadge>()
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_ITEM_BADGES.has(item as ItemBadge)) {
+      set.add(item as ItemBadge)
+    }
+  }
+  return Array.from(set)
+}
+
+function sanitizeTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const set = new Set<string>()
+  for (const item of raw.slice(0, 24)) {
+    if (typeof item === 'string') {
+      const clean = item.trim().toLowerCase().slice(0, 40)
+      if (clean) set.add(clean)
+    }
+  }
+  return Array.from(set)
+}
+
+async function checkAdminLoginLockout(
   db: D1Database,
   tenantId: string,
   clientIp: string,
   nowMs: number
 ): Promise<{ locked: boolean; retryAfterSeconds: number }> {
-  const rateKey = `pin:${tenantId}:${clientIp}`
+  const rateKey = `admin_login:${tenantId}:${clientIp}`
   const row = await db
     .prepare('SELECT * FROM security_rate_limits WHERE rate_key = ? AND tenant_id = ? LIMIT 1')
     .bind(rateKey, tenantId)
@@ -284,13 +775,13 @@ async function checkAdminPinLockout(
   return { locked: false, retryAfterSeconds: 0 }
 }
 
-async function recordAdminPinFailure(
+async function recordAdminLoginFailure(
   db: D1Database,
   tenantId: string,
   clientIp: string,
   nowMs: number
 ): Promise<{ locked: boolean; retryAfterSeconds: number; attemptsRemaining: number }> {
-  const rateKey = `pin:${tenantId}:${clientIp}`
+  const rateKey = `admin_login:${tenantId}:${clientIp}`
   const nowIso = new Date(nowMs).toISOString()
 
   const row = await db
@@ -301,18 +792,18 @@ async function recordAdminPinFailure(
   const withinWindow =
     row &&
     Number(row.blocked_until_ms) <= nowMs &&
-    nowMs - Number(row.window_start_ms) < ADMIN_PIN_WINDOW_MS
+    nowMs - Number(row.window_start_ms) < ADMIN_LOGIN_WINDOW_MS
 
   const nextHits = withinWindow ? Number(row.hits) + 1 : 1
   const nextWindowStart = withinWindow ? Number(row.window_start_ms) : nowMs
-  const locked = nextHits >= ADMIN_PIN_MAX_FAILURES
-  const blockedUntil = locked ? nowMs + ADMIN_PIN_LOCKOUT_MS : 0
+  const locked = nextHits >= ADMIN_LOGIN_MAX_FAILURES
+  const blockedUntil = locked ? nowMs + ADMIN_LOGIN_LOCKOUT_MS : 0
 
   await db
     .prepare(
       `INSERT INTO security_rate_limits
         (rate_key, tenant_id, scope, hits, window_start_ms, blocked_until_ms, updated_at)
-       VALUES (?, ?, 'admin_pin', ?, ?, ?, ?)
+       VALUES (?, ?, 'admin_login', ?, ?, ?, ?)
        ON CONFLICT(rate_key) DO UPDATE SET
          hits = excluded.hits,
          window_start_ms = excluded.window_start_ms,
@@ -324,80 +815,56 @@ async function recordAdminPinFailure(
 
   return {
     locked,
-    retryAfterSeconds: locked ? Math.ceil(ADMIN_PIN_LOCKOUT_MS / 1000) : 0,
-    attemptsRemaining: Math.max(0, ADMIN_PIN_MAX_FAILURES - nextHits),
+    retryAfterSeconds: locked ? Math.ceil(ADMIN_LOGIN_LOCKOUT_MS / 1000) : 0,
+    attemptsRemaining: Math.max(0, ADMIN_LOGIN_MAX_FAILURES - nextHits),
   }
 }
 
-async function clearAdminPinFailures(
+async function clearAdminLoginFailures(
   db: D1Database,
   tenantId: string,
   clientIp: string
 ): Promise<void> {
-  const rateKey = `pin:${tenantId}:${clientIp}`
+  const rateKey = `admin_login:${tenantId}:${clientIp}`
   await db
     .prepare('DELETE FROM security_rate_limits WHERE rate_key = ? AND tenant_id = ?')
     .bind(rateKey, tenantId)
     .run()
 }
 
-async function hasValidAdminHeader(
+async function hasValidAdminToken(
   request: Request,
-  env: Env,
-  tenant: TenantConfig
+  env: WorkerEnv,
+  tenant: TenantConfig,
+  preloadedSettings?: TenantSettingsRow
 ): Promise<boolean> {
-  const provided = request.headers.get('X-Admin-Pin')
-  if (!provided || !provided.trim()) return false
-  const clientIp = extractClientIp(request)
-  const lock = await checkAdminPinLockout(env.DB, tenant.id, clientIp, Date.now())
-  if (lock.locked) return false
-  return verifyAdminPinValue(provided, getExpectedAdminPin(tenant, env))
+  const token = extractBearerToken(request)
+  if (!token) return false
+
+  const payload = await verifyAndDecodeAuthToken(token, getHmacSecret(env))
+  if (
+    !payload ||
+    payload.role !== 'admin' ||
+    payload.sub !== 'admin' ||
+    payload.tenantId !== tenant.id ||
+    typeof payload.pwdVer !== 'string'
+  ) {
+    return false
+  }
+
+  const settings = preloadedSettings ?? (await ensureTenantCatalogAndSettings(env.DB, tenant, env))
+  return timingSafeEqualString(payload.pwdVer, settings.admin_password_hash.slice(0, 12))
 }
 
 async function requireAdminAuth(
   request: Request,
-  env: Env,
+  env: WorkerEnv,
   tenant: TenantConfig
 ): Promise<Response | null> {
-  const clientIp = extractClientIp(request)
-  const nowMs = Date.now()
-  const lock = await checkAdminPinLockout(env.DB, tenant.id, clientIp, nowMs)
-  if (lock.locked) {
-    const mins = Math.max(1, Math.ceil(lock.retryAfterSeconds / 60))
-    return errorResponse(
-      `Acceso bloqueado temporalmente por intentos fallidos. Probá nuevamente en ${mins} ${mins === 1 ? 'minuto' : 'minutos'}.`,
-      429,
-      { retryAfterSeconds: lock.retryAfterSeconds },
-      { 'Retry-After': String(lock.retryAfterSeconds) }
-    )
-  }
-
-  const provided = request.headers.get('X-Admin-Pin')
-  if (!provided || !provided.trim()) {
+  const valid = await hasValidAdminToken(request, env, tenant)
+  if (!valid) {
     return unauthorizedAdminResponse()
   }
-
-  const valid = await verifyAdminPinValue(provided, getExpectedAdminPin(tenant, env))
-  if (!valid) {
-    const failure = await recordAdminPinFailure(env.DB, tenant.id, clientIp, nowMs)
-    if (failure.locked) {
-      return errorResponse(
-        'Demasiados intentos fallidos. Acceso bloqueado por 5 minutos.',
-        429,
-        { retryAfterSeconds: failure.retryAfterSeconds, attemptsRemaining: 0 },
-        { 'Retry-After': String(failure.retryAfterSeconds) }
-      )
-    }
-    return jsonResponse(
-      {
-        ok: false,
-        error: 'PIN de administrador incorrecto.',
-        attemptsRemaining: failure.attemptsRemaining,
-      },
-      401
-    )
-  }
-
   return null
 }
 
@@ -517,65 +984,98 @@ type StaffAuthResult =
 
 async function resolveStaffAuth(
   request: Request,
-  env: Env,
+  env: WorkerEnv,
   tenant: TenantConfig
 ): Promise<StaffAuthResult> {
-  const adminHeader = request.headers.get('X-Admin-Pin')
-  if (adminHeader && adminHeader.trim().length > 0) {
-    const authErr = await requireAdminAuth(request, env, tenant)
-    if (authErr) return { ok: false, response: authErr }
+  const token = extractBearerToken(request)
+  if (!token) {
+    return { ok: false, response: unauthorizedAdminResponse('Token de autorización requerido.') }
+  }
+
+  const payload = await verifyAndDecodeAuthToken(token, getHmacSecret(env))
+  if (!payload || payload.tenantId !== tenant.id) {
+    return { ok: false, response: unauthorizedAdminResponse('Sesión inválida o expirada.') }
+  }
+
+  if (payload.role === 'admin' && payload.sub === 'admin' && typeof payload.pwdVer === 'string') {
+    const settings = await ensureTenantCatalogAndSettings(env.DB, tenant, env)
+    const pwdMatches = await timingSafeEqualString(
+      payload.pwdVer,
+      settings.admin_password_hash.slice(0, 12)
+    )
+    if (!pwdMatches) {
+      return {
+        ok: false,
+        response: unauthorizedAdminResponse('Tu sesión venció por cambio de contraseña.'),
+      }
+    }
     return { ok: true, role: 'admin' }
   }
 
-  const waiterHeader = request.headers.get('X-Waiter-Pin')
-  if (waiterHeader && waiterHeader.trim().length > 0) {
-    const clientIp = extractClientIp(request)
-    const nowMs = Date.now()
-    const lock = await checkWaiterPinLockout(env.DB, tenant.id, clientIp, nowMs)
-    if (lock.locked) {
-      const mins = Math.max(1, Math.ceil(lock.retryAfterSeconds / 60))
+  if (payload.role === 'waiter' && typeof payload.sub === 'string' && payload.sub.length > 0) {
+    const row = await env.DB.prepare(
+      `SELECT id, name FROM waiters
+       WHERE id = ? AND tenant_id = ? AND active = 1
+       LIMIT 1`
+    )
+      .bind(payload.sub, tenant.id)
+      .first<{ id: string; name: string }>()
+
+    if (!row) {
       return {
         ok: false,
-        response: errorResponse(
-          `Demasiados intentos fallidos. Esperá ${mins} ${mins === 1 ? 'minuto' : 'minutos'} antes de volver a intentar.`,
-          429,
-          { retryAfterSeconds: lock.retryAfterSeconds, attemptsRemaining: 0 },
-          { 'Retry-After': String(lock.retryAfterSeconds) }
-        ),
+        response: unauthorizedAdminResponse('Sesión de mozo inválida o cuenta desactivada.'),
       }
     }
-
-    const waiter = await findActiveWaiterByPin(env.DB, tenant.id, waiterHeader)
-    if (!waiter) {
-      const failure = await recordWaiterPinFailure(env.DB, tenant.id, clientIp, nowMs)
-      if (failure.locked) {
-        return {
-          ok: false,
-          response: errorResponse(
-            'Demasiados intentos fallidos. Acceso de salón bloqueado durante 5 minutos.',
-            429,
-            { retryAfterSeconds: failure.retryAfterSeconds, attemptsRemaining: 0 },
-            { 'Retry-After': String(failure.retryAfterSeconds) }
-          ),
-        }
-      }
-      return {
-        ok: false,
-        response: jsonResponse(
-          {
-            ok: false,
-            error: 'PIN de mozo inválido o cuenta desactivada.',
-            attemptsRemaining: failure.attemptsRemaining,
-          },
-          401
-        ),
-      }
-    }
-
-    return { ok: true, role: 'waiter', waiter }
+    return { ok: true, role: 'waiter', waiter: { id: row.id, name: row.name } }
   }
 
-  return { ok: false, response: unauthorizedAdminResponse('PIN de acceso requerido') }
+  return { ok: false, response: unauthorizedAdminResponse('Sesión inválida o sin permisos.') }
+}
+
+async function enforceGeofenceIfRequired(
+  request: Request,
+  env: WorkerEnv,
+  tenant: TenantConfig,
+  settingsRow: TenantSettingsRow,
+  rawGeo: unknown
+): Promise<Response | null> {
+  if (Number(settingsRow.require_geofence) !== 1) return null
+
+  const isAdmin = await hasValidAdminToken(request, env, tenant, settingsRow)
+  if (isAdmin) return null
+
+  const geo = parseGeoCoords(rawGeo)
+  if (!geo) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'OUT_OF_GEOFENCE',
+        reason: 'missing_gps',
+        radiusMeters: tenant.location.radiusMeters,
+        error: 'Activá el GPS para confirmar que estás en el local.',
+      },
+      403
+    )
+  }
+
+  const distance = haversineMeters(geo.lat, geo.lng, tenant.location.lat, tenant.location.lng)
+  if (distance > tenant.location.radiusMeters) {
+    const roundedDistance = Math.round(distance)
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'OUT_OF_GEOFENCE',
+        reason: 'outside_radius',
+        distanceMeters: roundedDistance,
+        radiusMeters: tenant.location.radiusMeters,
+        error: `Estás fuera del radio del local (${roundedDistance} m). Solo podés enviar pedidos o llamar al mozo estando en ${tenant.name}.`,
+      },
+      403
+    )
+  }
+
+  return null
 }
 
 async function loadTenantWaitersWithMetrics(
@@ -708,16 +1208,16 @@ function buildSlidingWindowUpsert(
 
 /**
  * Reconstruye y cotiza estrictamente en el servidor cada ítem del pedido usando
- * exclusivamente `tenant.menu` y sus `customizationGroups`.
- * Rechaza cantidades negativas/decimales/NaN, precios manipulados negativos/NaN,
- * ítems inexistentes o de otro comercio, opciones inválidas y montos <= $0.
+ * exclusivamente los productos cargados desde D1 (`menu_items`) y sus `customizationGroups`.
+ * Rechaza productos sin stock o inexistentes con code='OUT_OF_STOCK' y outOfStockItemIds,
+ * cantidades inválidas, precios manipulados y montos <= $0.
  */
 function resolveAndPriceOrderItems(
-  tenant: TenantConfig,
+  catalogMenu: MenuItem[],
   rawItems: unknown
 ):
   | { ok: true; items: CartItem[]; total: number; itemCount: number }
-  | { ok: false; error: string } {
+  | { ok: false; error: string; code?: 'OUT_OF_STOCK'; outOfStockItemIds?: string[] } {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return { ok: false, error: 'El pedido debe incluir al menos un producto.' }
   }
@@ -725,23 +1225,37 @@ function resolveAndPriceOrderItems(
     return { ok: false, error: `Máximo ${MAX_ORDER_ITEMS} ítems por pedido.` }
   }
 
-  const menuById = new Map(tenant.menu.map((item) => [item.id, item]))
-  const verifiedItems: CartItem[] = []
+  const menuById = new Map(catalogMenu.map((item) => [item.id, item]))
+  const outOfStockSet = new Set<string>()
 
   for (const raw of rawItems) {
     if (!raw || typeof raw !== 'object') {
       return { ok: false, error: 'Formato de producto inválido en el pedido.' }
     }
+    const candidate = raw as Partial<CartItem>
+    const menuItemId = typeof candidate.menuItemId === 'string' ? candidate.menuItemId.trim() : ''
+    const menuItem = menuById.get(menuItemId)
+    if (!menuItem || menuItem.inStock === false) {
+      outOfStockSet.add(menuItemId || 'desconocido')
+    }
+  }
+
+  if (outOfStockSet.size > 0) {
+    return {
+      ok: false,
+      code: 'OUT_OF_STOCK',
+      outOfStockItemIds: Array.from(outOfStockSet),
+      error: 'Uno o más productos están sin stock por hoy.',
+    }
+  }
+
+  const verifiedItems: CartItem[] = []
+
+  for (const raw of rawItems) {
     const candidate = raw as Partial<CartItem> & { quantity?: unknown; unitPrice?: unknown }
 
     const menuItemId = typeof candidate.menuItemId === 'string' ? candidate.menuItemId.trim() : ''
-    const menuItem = menuById.get(menuItemId)
-    if (!menuItem) {
-      return {
-        ok: false,
-        error: 'Uno o más productos no existen en la carta activa de este comercio.',
-      }
-    }
+    const menuItem = menuById.get(menuItemId)!
 
     if (
       typeof candidate.quantity !== 'number' ||
@@ -835,7 +1349,7 @@ function resolveAndPriceOrderItems(
     const optionsDelta = verifiedOptions.reduce((sum, opt) => sum + opt.priceDelta, 0)
     const serverUnitPrice = Math.round(menuItem.price + optionsDelta)
 
-    if (!Number.isSafeInteger(serverUnitPrice) || serverUnitPrice <= 0) {
+    if (!Number.isSafeInteger(serverUnitPrice) || serverUnitPrice < 0) {
       return { ok: false, error: 'Error de configuración de precio del producto.' }
     }
 
@@ -1177,7 +1691,11 @@ async function seedTenantDemo(db: D1Database, tenant: TenantConfig): Promise<voi
   await db.batch(statements)
 }
 
-async function ensureTenantInitialized(db: D1Database, tenant: TenantConfig): Promise<string> {
+async function ensureTenantInitialized(
+  db: D1Database,
+  tenant: TenantConfig,
+  env: WorkerEnv
+): Promise<TenantSettingsRow> {
   const countRow = await db
     .prepare('SELECT COUNT(*) AS cnt FROM tables_state WHERE tenant_id = ?')
     .bind(tenant.id)
@@ -1186,15 +1704,17 @@ async function ensureTenantInitialized(db: D1Database, tenant: TenantConfig): Pr
   if (!countRow || Number(countRow.cnt) === 0) {
     await seedTenantDemo(db, tenant)
   }
-  return tenant.id
+  return ensureTenantCatalogAndSettings(db, tenant, env)
 }
 
 async function loadTenantState(
   db: D1Database,
   tenant: TenantConfig,
+  env: WorkerEnv,
   options?: { includeClubMembers?: boolean }
 ): Promise<TenantRuntimeState> {
-  const tenantId = await ensureTenantInitialized(db, tenant)
+  const settingsRow = await ensureTenantInitialized(db, tenant, env)
+  const tenantId = tenant.id
   const includeClubMembers = options?.includeClubMembers === true
 
   const batchQueries: D1PreparedStatement[] = [
@@ -1202,10 +1722,13 @@ async function loadTenantState(
       .prepare('SELECT * FROM tables_state WHERE tenant_id = ? ORDER BY table_number ASC')
       .bind(tenantId),
     db
-      .prepare('SELECT * FROM orders WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 60')
+      .prepare('SELECT * FROM orders WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 300')
       .bind(tenantId),
     db
       .prepare('SELECT * FROM live_alerts WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 20')
+      .bind(tenantId),
+    db
+      .prepare('SELECT * FROM menu_items WHERE tenant_id = ? ORDER BY sort_order ASC, name ASC')
       .bind(tenantId),
   ]
 
@@ -1221,14 +1744,19 @@ async function loadTenantState(
   const tableRows = (results[0]?.results ?? []) as TableRow[]
   const orderRows = (results[1]?.results ?? []) as OrderRow[]
   const alertRows = (results[2]?.results ?? []) as AlertRow[]
+  const menuRows = (results[3]?.results ?? []) as MenuItemRow[]
   const memberRows = includeClubMembers
-    ? ((results[3]?.results ?? []) as ClubMemberRow[])
+    ? ((results[4]?.results ?? []) as ClubMemberRow[])
     : []
 
   const orders: Order[] = orderRows.map((row) => {
     const items = parseCartItems(row.items_json)
     const isRewardRedemption =
       Number(row.total) === 0 && items.some((item) => item.name.includes('CANJE CLUB:'))
+    const paymentMethod =
+      row.payment_method && VALID_PAYMENT_METHODS.has(row.payment_method)
+        ? row.payment_method
+        : undefined
     return {
       id: row.id,
       tenantId: row.tenant_id,
@@ -1240,6 +1768,8 @@ async function loadTenantState(
       updatedAt: row.updated_at,
       customerName: row.customer_name ?? undefined,
       handledByWaiter: row.handled_by_waiter ?? undefined,
+      paymentMethod,
+      isClosed: Number(row.is_closed) === 1,
       ...(isRewardRedemption ? { isRewardRedemption: true } : {}),
     }
   })
@@ -1298,12 +1828,17 @@ async function loadTenantState(
     handledByWaiter: row.handled_by_waiter ?? undefined,
   }))
 
+  const menu: MenuItem[] = menuRows.map(mapMenuItemRow)
+  const settings = mapTenantSettingsToPublic(settingsRow, tenant)
+
   return {
     tenantId,
     tables,
     orders,
     clubMembers,
     alerts,
+    menu,
+    settings,
     updatedAt: new Date().toISOString(),
   }
 }
@@ -1316,8 +1851,169 @@ async function readJsonBody<T>(request: Request): Promise<T | null> {
   }
 }
 
+async function executeCallWaiter(
+  db: D1Database,
+  tenant: TenantConfig,
+  env: WorkerEnv,
+  tableNumber: number,
+  request: Request
+): Promise<Response> {
+  const tenantId = tenant.id
+  const now = new Date().toISOString()
+  const alertId = `alert_${crypto.randomUUID()}`
+  const message = `Mesa ${tableNumber} está llamando al mozo`
+  const createdAlert: LiveAlert = {
+    id: alertId,
+    tenantId,
+    type: 'waiter',
+    tableNumber,
+    message,
+    createdAt: now,
+    acknowledged: false,
+  }
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO tables_state (tenant_id, table_number, status, waiter_called_at, updated_at)
+         VALUES (?, ?, 'calling_waiter', ?, ?)
+         ON CONFLICT(tenant_id, table_number) DO UPDATE SET
+           status = 'calling_waiter',
+           waiter_called_at = excluded.waiter_called_at,
+           updated_at = excluded.updated_at`
+      )
+      .bind(tenantId, tableNumber, now, now),
+    db
+      .prepare(
+        `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
+         VALUES (?, ?, 'waiter', ?, ?, 0, ?)`
+      )
+      .bind(alertId, tenantId, tableNumber, message, now),
+  ])
+
+  const isAdmin = await hasValidAdminToken(request, env, tenant)
+  const state = await loadTenantState(db, tenant, env, { includeClubMembers: isAdmin })
+  return jsonResponse({ ok: true, alert: createdAlert, state })
+}
+
+async function executeRequestBill(
+  db: D1Database,
+  tenant: TenantConfig,
+  env: WorkerEnv,
+  tableNumber: number,
+  paymentMethod: PaymentMethod,
+  request: Request
+): Promise<Response> {
+  const tenantId = tenant.id
+  const now = new Date().toISOString()
+  const alertId = `alert_${crypto.randomUUID()}`
+  const message = `Mesa ${tableNumber} pidió la cuenta (${PAYMENT_LABELS[paymentMethod]})`
+  const createdAlert: LiveAlert = {
+    id: alertId,
+    tenantId,
+    type: 'bill',
+    tableNumber,
+    message,
+    createdAt: now,
+    acknowledged: false,
+  }
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO tables_state (tenant_id, table_number, status, payment_method, bill_requested_at, updated_at)
+         VALUES (?, ?, 'requesting_bill', ?, ?, ?)
+         ON CONFLICT(tenant_id, table_number) DO UPDATE SET
+           status = 'requesting_bill',
+           payment_method = excluded.payment_method,
+           bill_requested_at = excluded.bill_requested_at,
+           updated_at = excluded.updated_at`
+      )
+      .bind(tenantId, tableNumber, paymentMethod, now, now),
+    db
+      .prepare(
+        `UPDATE orders
+         SET payment_method = ?, updated_at = ?
+         WHERE tenant_id = ? AND table_number = ? AND is_closed = 0`
+      )
+      .bind(paymentMethod, now, tenantId, tableNumber),
+    db
+      .prepare(
+        `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
+         VALUES (?, ?, 'bill', ?, ?, 0, ?)`
+      )
+      .bind(alertId, tenantId, tableNumber, message, now),
+  ])
+
+  const isAdmin = await hasValidAdminToken(request, env, tenant)
+  const state = await loadTenantState(db, tenant, env, { includeClubMembers: isAdmin })
+  return jsonResponse({ ok: true, alert: createdAlert, state })
+}
+
+async function executeCloseTable(
+  db: D1Database,
+  tenant: TenantConfig,
+  env: WorkerEnv,
+  tableNumber: number,
+  explicitPaymentMethod?: PaymentMethod
+): Promise<Response> {
+  const tenantId = tenant.id
+  const now = new Date().toISOString()
+
+  const tableRow = await db
+    .prepare('SELECT payment_method FROM tables_state WHERE tenant_id = ? AND table_number = ? LIMIT 1')
+    .bind(tenantId, tableNumber)
+    .first<{ payment_method: PaymentMethod | null }>()
+
+  const tableMethod =
+    tableRow?.payment_method && VALID_PAYMENT_METHODS.has(tableRow.payment_method)
+      ? tableRow.payment_method
+      : undefined
+  const resolvedMethod: PaymentMethod = explicitPaymentMethod ?? tableMethod ?? 'efectivo'
+
+  const closeOrdersStmt = explicitPaymentMethod
+    ? db
+        .prepare(
+          `UPDATE orders
+           SET payment_method = ?, status = 'delivered', is_closed = 1, updated_at = ?
+           WHERE tenant_id = ? AND table_number = ? AND is_closed = 0`
+        )
+        .bind(resolvedMethod, now, tenantId, tableNumber)
+    : db
+        .prepare(
+          `UPDATE orders
+           SET payment_method = COALESCE(payment_method, ?), status = 'delivered', is_closed = 1, updated_at = ?
+           WHERE tenant_id = ? AND table_number = ? AND is_closed = 0`
+        )
+        .bind(resolvedMethod, now, tenantId, tableNumber)
+
+  await db.batch([
+    closeOrdersStmt,
+    db
+      .prepare(
+        `INSERT INTO tables_state (tenant_id, table_number, status, payment_method, waiter_called_at, bill_requested_at, updated_at)
+         VALUES (?, ?, 'free', NULL, NULL, NULL, ?)
+         ON CONFLICT(tenant_id, table_number) DO UPDATE SET
+           status = 'free',
+           payment_method = NULL,
+           waiter_called_at = NULL,
+           bill_requested_at = NULL,
+           updated_at = excluded.updated_at`
+      )
+      .bind(tenantId, tableNumber, now),
+    db
+      .prepare('UPDATE live_alerts SET acknowledged = 1 WHERE tenant_id = ? AND table_number = ?')
+      .bind(tenantId, tableNumber),
+  ])
+
+  const state = await loadTenantState(db, tenant, env, { includeClubMembers: true })
+  return jsonResponse({ ok: true, state })
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, rawEnv: Env): Promise<Response> {
+    const env = rawEnv as WorkerEnv
+
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: SECURITY_HEADERS })
     }
@@ -1340,15 +2036,15 @@ export default {
     const clientIp = extractClientIp(request)
 
     try {
-      // POST /api/:tenantId/admin/verify-pin (Rate limited: 5 fallos => 5 min bloqueo en D1)
+      // POST /api/:tenantId/auth/login (PBKDF2-SHA256 + HMAC-SHA256 12h + rate limit 5 fallos / 15 min)
       if (
-        resource === 'admin' &&
+        resource === 'auth' &&
         segments.length === 4 &&
-        segments[3] === 'verify-pin' &&
+        segments[3] === 'login' &&
         request.method === 'POST'
       ) {
         const nowMs = Date.now()
-        const lock = await checkAdminPinLockout(env.DB, tenantId, clientIp, nowMs)
+        const lock = await checkAdminLoginLockout(env.DB, tenantId, clientIp, nowMs)
         if (lock.locked) {
           const mins = Math.max(1, Math.ceil(lock.retryAfterSeconds / 60))
           return errorResponse(
@@ -1359,18 +2055,24 @@ export default {
           )
         }
 
-        const body = await readJsonBody<{ pin?: string }>(request)
-        const candidatePin =
-          typeof body?.pin === 'string' && body.pin.trim().length > 0
-            ? body.pin
-            : request.headers.get('X-Admin-Pin')
+        const body = await readJsonBody<{ password?: unknown }>(request)
+        const candidatePassword =
+          typeof body?.password === 'string' ? body.password.trim() : ''
 
-        const valid = await verifyAdminPinValue(candidatePin, getExpectedAdminPin(tenant, env))
+        const settings = await ensureTenantCatalogAndSettings(env.DB, tenant, env)
+        const valid =
+          candidatePassword.length > 0 &&
+          (await verifyPasswordPbkdf2(
+            candidatePassword,
+            settings.admin_salt,
+            settings.admin_password_hash
+          ))
+
         if (!valid) {
-          const failure = await recordAdminPinFailure(env.DB, tenantId, clientIp, nowMs)
+          const failure = await recordAdminLoginFailure(env.DB, tenantId, clientIp, nowMs)
           if (failure.locked) {
             return errorResponse(
-              'Demasiados intentos fallidos. Acceso bloqueado durante 5 minutos.',
+              'Demasiados intentos fallidos. Acceso bloqueado durante 15 minutos.',
               429,
               { retryAfterSeconds: failure.retryAfterSeconds, attemptsRemaining: 0 },
               { 'Retry-After': String(failure.retryAfterSeconds) }
@@ -1379,18 +2081,460 @@ export default {
           return jsonResponse(
             {
               ok: false,
-              error: `PIN incorrecto. Te quedan ${failure.attemptsRemaining} ${failure.attemptsRemaining === 1 ? 'intento' : 'intentos'}.`,
+              error: `Contraseña incorrecta. Te ${failure.attemptsRemaining === 1 ? 'queda' : 'quedan'} ${failure.attemptsRemaining} ${failure.attemptsRemaining === 1 ? 'intento' : 'intentos'}.`,
               attemptsRemaining: failure.attemptsRemaining,
             },
             401
           )
         }
 
-        await clearAdminPinFailures(env.DB, tenantId, clientIp)
-        return jsonResponse({ ok: true })
+        await clearAdminLoginFailures(env.DB, tenantId, clientIp)
+        const issued = await issueAdminToken(tenantId, settings.admin_password_hash, env)
+        return jsonResponse({
+          ok: true,
+          token: issued.token,
+          expiresAt: issued.expiresAt,
+          role: 'admin',
+        })
       }
 
-      // POST /api/:tenantId/waiters/auth (Login individual de mozo con rate limit 5 fallos / 5 min)
+      // POST /api/:tenantId/auth/change-password (Solo Admin Bearer; rota salt+hash PBKDF2 e invalida tokens previos)
+      if (
+        resource === 'auth' &&
+        segments.length === 4 &&
+        segments[3] === 'change-password' &&
+        request.method === 'POST'
+      ) {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        const body = await readJsonBody<{ currentPassword?: unknown; newPassword?: unknown }>(
+          request
+        )
+        const currentPassword =
+          typeof body?.currentPassword === 'string' ? body.currentPassword.trim() : ''
+        const newPassword =
+          typeof body?.newPassword === 'string' ? body.newPassword.trim() : ''
+
+        if (!currentPassword) {
+          return errorResponse('Ingresá tu contraseña actual.')
+        }
+        if (newPassword.length < 6) {
+          return errorResponse('La nueva contraseña debe tener al menos 6 caracteres.')
+        }
+        if (newPassword.length > 128) {
+          return errorResponse('La nueva contraseña no puede superar los 128 caracteres.')
+        }
+
+        const settings = await ensureTenantCatalogAndSettings(env.DB, tenant, env)
+        const currentValid = await verifyPasswordPbkdf2(
+          currentPassword,
+          settings.admin_salt,
+          settings.admin_password_hash
+        )
+        if (!currentValid) {
+          return jsonResponse(
+            { ok: false, error: 'La contraseña actual es incorrecta.' },
+            401
+          )
+        }
+
+        const newSalt = generateHexSalt(16)
+        const newHash = await hashPasswordPbkdf2(newPassword, newSalt)
+        const now = new Date().toISOString()
+
+        await env.DB.prepare(
+          `UPDATE tenant_settings
+           SET admin_password_hash = ?, admin_salt = ?, updated_at = ?
+           WHERE tenant_id = ?`
+        )
+          .bind(newHash, newSalt, now, tenantId)
+          .run()
+
+        const issued = await issueAdminToken(tenantId, newHash, env)
+        return jsonResponse({
+          ok: true,
+          token: issued.token,
+          expiresAt: issued.expiresAt,
+        })
+      }
+
+      // PATCH /api/:tenantId/settings (Solo Admin Bearer)
+      if (resource === 'settings' && segments.length === 3 && request.method === 'PATCH') {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        await ensureTenantCatalogAndSettings(env.DB, tenant, env)
+        const body = await readJsonBody<{ requireGeofence?: unknown }>(request)
+        if (typeof body?.requireGeofence !== 'boolean') {
+          return errorResponse('Indicá requireGeofence como booleano válido.')
+        }
+
+        const now = new Date().toISOString()
+        await env.DB.prepare(
+          `UPDATE tenant_settings
+           SET require_geofence = ?, updated_at = ?
+           WHERE tenant_id = ?`
+        )
+          .bind(body.requireGeofence ? 1 : 0, now, tenantId)
+          .run()
+
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
+        return jsonResponse({
+          ok: true,
+          settings: state.settings,
+          state,
+        })
+      }
+
+      // POST /api/:tenantId/menu (Solo Admin Bearer — crear producto en catálogo D1)
+      if (resource === 'menu' && segments.length === 3 && request.method === 'POST') {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        await ensureTenantInitialized(env.DB, tenant, env)
+        const body = await readJsonBody<{
+          name?: unknown
+          category?: unknown
+          description?: unknown
+          price?: unknown
+          image?: unknown
+          imageUrl?: unknown
+          inStock?: unknown
+          sortOrder?: unknown
+          customizationGroups?: unknown
+          badges?: unknown
+          tags?: unknown
+          prepMinutes?: unknown
+          popularScore?: unknown
+        }>(request)
+
+        if (!body) {
+          return errorResponse('Datos del producto inválidos.')
+        }
+
+        const cleanName = typeof body.name === 'string' ? body.name.trim().slice(0, 90) : ''
+        if (cleanName.length < 2) {
+          return errorResponse('El nombre del producto debe tener al menos 2 caracteres.')
+        }
+
+        const category = typeof body.category === 'string' ? body.category.trim() : ''
+        if (!VALID_MENU_CATEGORIES.has(category as MenuCategoryId)) {
+          return errorResponse('Categoría inválida. Usá cafeteria, jugos, dulce o salado.')
+        }
+
+        if (
+          typeof body.price !== 'number' ||
+          !Number.isInteger(body.price) ||
+          body.price < 0 ||
+          body.price > 10_000_000
+        ) {
+          return errorResponse('El precio debe ser un número entero mayor o igual a 0.')
+        }
+
+        const description =
+          typeof body.description === 'string' ? body.description.trim().slice(0, 400) : ''
+
+        const imageCheck = validateMenuImageUrl(
+          body.image !== undefined ? body.image : body.imageUrl
+        )
+        if (!imageCheck.ok) {
+          return errorResponse(imageCheck.error)
+        }
+
+        const groupsCheck = sanitizeCustomizationGroups(body.customizationGroups)
+        if (!groupsCheck.ok) {
+          return errorResponse(groupsCheck.error)
+        }
+
+        const inStock = typeof body.inStock === 'boolean' ? body.inStock : true
+        const badges = sanitizeBadges(body.badges)
+        const tags = sanitizeTags(body.tags)
+        const prepMinutes =
+          typeof body.prepMinutes === 'number' &&
+          Number.isInteger(body.prepMinutes) &&
+          body.prepMinutes >= 1 &&
+          body.prepMinutes <= 120
+            ? body.prepMinutes
+            : 5
+        const popularScore =
+          typeof body.popularScore === 'number' &&
+          Number.isInteger(body.popularScore) &&
+          body.popularScore >= 0 &&
+          body.popularScore <= 100
+            ? body.popularScore
+            : 75
+
+        let sortOrder: number
+        if (typeof body.sortOrder === 'number' && Number.isInteger(body.sortOrder)) {
+          sortOrder = body.sortOrder
+        } else {
+          const maxRow = await env.DB.prepare(
+            'SELECT MAX(sort_order) AS max_sort FROM menu_items WHERE tenant_id = ?'
+          )
+            .bind(tenantId)
+            .first<{ max_sort: number | null }>()
+          sortOrder = Number(maxRow?.max_sort ?? -10) + 10
+        }
+
+        const slug =
+          cleanName
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 28) || 'producto'
+        const itemId = `${tenantId}-${slug}-${crypto.randomUUID().slice(0, 6)}`
+        const now = new Date().toISOString()
+
+        await env.DB.prepare(
+          `INSERT INTO menu_items
+            (id, tenant_id, category, name, description, price, image_url, in_stock, sort_order,
+             customization_groups_json, badges_json, tags_json, popular_score, prep_minutes, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(
+            itemId,
+            tenantId,
+            category,
+            cleanName,
+            description,
+            body.price,
+            imageCheck.value,
+            inStock ? 1 : 0,
+            sortOrder,
+            groupsCheck.value.length > 0 ? JSON.stringify(groupsCheck.value) : null,
+            JSON.stringify(badges),
+            JSON.stringify(tags),
+            popularScore,
+            prepMinutes,
+            now
+          )
+          .run()
+
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
+        const createdItem = state.menu.find((m) => m.id === itemId)
+        return jsonResponse(
+          {
+            ok: true,
+            item: createdItem,
+            menu: state.menu,
+            state,
+          },
+          201
+        )
+      }
+
+      // PATCH / DELETE /api/:tenantId/menu/:itemId (Solo Admin Bearer)
+      if (
+        resource === 'menu' &&
+        segments.length === 4 &&
+        (request.method === 'PATCH' || request.method === 'DELETE')
+      ) {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        await ensureTenantInitialized(env.DB, tenant, env)
+        const itemId = decodeURIComponent(segments[3])
+
+        if (request.method === 'DELETE') {
+          const delRes = await env.DB.prepare(
+            'DELETE FROM menu_items WHERE id = ? AND tenant_id = ?'
+          )
+            .bind(itemId, tenantId)
+            .run()
+
+          if (!delRes.meta || Number(delRes.meta.changes) === 0) {
+            return errorResponse('Producto no encontrado en este comercio.', 404)
+          }
+
+          const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
+          return jsonResponse({
+            ok: true,
+            deletedId: itemId,
+            menu: state.menu,
+            state,
+          })
+        }
+
+        const existing = await env.DB.prepare(
+          'SELECT * FROM menu_items WHERE id = ? AND tenant_id = ? LIMIT 1'
+        )
+          .bind(itemId, tenantId)
+          .first<MenuItemRow>()
+
+        if (!existing) {
+          return errorResponse('Producto no encontrado en este comercio.', 404)
+        }
+
+        const body = await readJsonBody<{
+          name?: unknown
+          category?: unknown
+          description?: unknown
+          price?: unknown
+          image?: unknown
+          imageUrl?: unknown
+          inStock?: unknown
+          sortOrder?: unknown
+          customizationGroups?: unknown
+          badges?: unknown
+          tags?: unknown
+          prepMinutes?: unknown
+          popularScore?: unknown
+        }>(request)
+
+        if (!body) {
+          return errorResponse('Datos de actualización inválidos.')
+        }
+
+        let nextName = existing.name
+        if (body.name !== undefined) {
+          const clean = typeof body.name === 'string' ? body.name.trim().slice(0, 90) : ''
+          if (clean.length < 2) {
+            return errorResponse('El nombre del producto debe tener al menos 2 caracteres.')
+          }
+          nextName = clean
+        }
+
+        let nextCategory = existing.category
+        if (body.category !== undefined) {
+          const cat = typeof body.category === 'string' ? body.category.trim() : ''
+          if (!VALID_MENU_CATEGORIES.has(cat as MenuCategoryId)) {
+            return errorResponse('Categoría inválida. Usá cafeteria, jugos, dulce o salado.')
+          }
+          nextCategory = cat
+        }
+
+        let nextDescription = existing.description
+        if (body.description !== undefined) {
+          if (typeof body.description !== 'string') {
+            return errorResponse('La descripción debe ser texto.')
+          }
+          nextDescription = body.description.trim().slice(0, 400)
+        }
+
+        let nextPrice = Number(existing.price)
+        if (body.price !== undefined) {
+          if (
+            typeof body.price !== 'number' ||
+            !Number.isInteger(body.price) ||
+            body.price < 0 ||
+            body.price > 10_000_000
+          ) {
+            return errorResponse('El precio debe ser un número entero mayor o igual a 0.')
+          }
+          nextPrice = body.price
+        }
+
+        let nextImageUrl = existing.image_url
+        if (body.image !== undefined || body.imageUrl !== undefined) {
+          const rawImg = body.image !== undefined ? body.image : body.imageUrl
+          const imgCheck = validateMenuImageUrl(rawImg)
+          if (!imgCheck.ok) {
+            return errorResponse(imgCheck.error)
+          }
+          nextImageUrl = imgCheck.value
+        }
+
+        let nextInStock = Number(existing.in_stock)
+        if (body.inStock !== undefined) {
+          if (typeof body.inStock !== 'boolean') {
+            return errorResponse('inStock debe ser booleano.')
+          }
+          nextInStock = body.inStock ? 1 : 0
+        }
+
+        let nextSortOrder = Number(existing.sort_order)
+        if (body.sortOrder !== undefined) {
+          if (typeof body.sortOrder !== 'number' || !Number.isInteger(body.sortOrder)) {
+            return errorResponse('sortOrder debe ser un número entero.')
+          }
+          nextSortOrder = body.sortOrder
+        }
+
+        let nextGroupsJson = existing.customization_groups_json
+        if (body.customizationGroups !== undefined) {
+          const groupsCheck = sanitizeCustomizationGroups(body.customizationGroups)
+          if (!groupsCheck.ok) {
+            return errorResponse(groupsCheck.error)
+          }
+          nextGroupsJson =
+            groupsCheck.value.length > 0 ? JSON.stringify(groupsCheck.value) : null
+        }
+
+        const nextBadgesJson =
+          body.badges !== undefined
+            ? JSON.stringify(sanitizeBadges(body.badges))
+            : existing.badges_json
+
+        const nextTagsJson =
+          body.tags !== undefined ? JSON.stringify(sanitizeTags(body.tags)) : existing.tags_json
+
+        let nextPrepMinutes = Number(existing.prep_minutes)
+        if (body.prepMinutes !== undefined) {
+          if (
+            typeof body.prepMinutes !== 'number' ||
+            !Number.isInteger(body.prepMinutes) ||
+            body.prepMinutes < 1 ||
+            body.prepMinutes > 120
+          ) {
+            return errorResponse('prepMinutes debe ser un entero entre 1 y 120.')
+          }
+          nextPrepMinutes = body.prepMinutes
+        }
+
+        let nextPopularScore = Number(existing.popular_score)
+        if (body.popularScore !== undefined) {
+          if (
+            typeof body.popularScore !== 'number' ||
+            !Number.isInteger(body.popularScore) ||
+            body.popularScore < 0 ||
+            body.popularScore > 100
+          ) {
+            return errorResponse('popularScore debe ser un entero entre 0 y 100.')
+          }
+          nextPopularScore = body.popularScore
+        }
+
+        const now = new Date().toISOString()
+        await env.DB.prepare(
+          `UPDATE menu_items
+           SET category = ?, name = ?, description = ?, price = ?, image_url = ?,
+               in_stock = ?, sort_order = ?, customization_groups_json = ?,
+               badges_json = ?, tags_json = ?, popular_score = ?, prep_minutes = ?, updated_at = ?
+           WHERE id = ? AND tenant_id = ?`
+        )
+          .bind(
+            nextCategory,
+            nextName,
+            nextDescription,
+            nextPrice,
+            nextImageUrl,
+            nextInStock,
+            nextSortOrder,
+            nextGroupsJson,
+            nextBadgesJson,
+            nextTagsJson,
+            nextPopularScore,
+            nextPrepMinutes,
+            now,
+            itemId,
+            tenantId
+          )
+          .run()
+
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
+        const updatedItem = state.menu.find((m) => m.id === itemId)
+        return jsonResponse({
+          ok: true,
+          item: updatedItem,
+          menu: state.menu,
+          state,
+        })
+      }
+
+      // POST /api/:tenantId/waiters/auth (Login individual de mozo con PIN de 4 dígitos, rate limit 5 fallos / 15 min -> HMAC token 12h)
       if (
         resource === 'waiters' &&
         segments.length === 4 &&
@@ -1409,18 +2553,15 @@ export default {
           )
         }
 
-        const body = await readJsonBody<{ pin?: string }>(request)
-        const candidatePin =
-          typeof body?.pin === 'string' && body.pin.trim().length > 0
-            ? body.pin
-            : request.headers.get('X-Waiter-Pin')
+        const body = await readJsonBody<{ pin?: unknown }>(request)
+        const candidatePin = typeof body?.pin === 'string' ? body.pin.trim() : ''
 
         const waiter = await findActiveWaiterByPin(env.DB, tenantId, candidatePin)
         if (!waiter) {
           const failure = await recordWaiterPinFailure(env.DB, tenantId, clientIp, nowMs)
           if (failure.locked) {
             return errorResponse(
-              'Demasiados intentos fallidos. Acceso de salón bloqueado durante 5 minutos.',
+              'Demasiados intentos fallidos. Acceso de salón bloqueado durante 15 minutos.',
               429,
               { retryAfterSeconds: failure.retryAfterSeconds, attemptsRemaining: 0 },
               { 'Retry-After': String(failure.retryAfterSeconds) }
@@ -1429,7 +2570,7 @@ export default {
           return jsonResponse(
             {
               ok: false,
-              error: `PIN de mozo incorrecto o inactivo. Te quedan ${failure.attemptsRemaining} ${failure.attemptsRemaining === 1 ? 'intento' : 'intentos'}.`,
+              error: `PIN de mozo incorrecto o inactivo. Te ${failure.attemptsRemaining === 1 ? 'queda' : 'quedan'} ${failure.attemptsRemaining} ${failure.attemptsRemaining === 1 ? 'intento' : 'intentos'}.`,
               attemptsRemaining: failure.attemptsRemaining,
             },
             401
@@ -1437,10 +2578,16 @@ export default {
         }
 
         await clearWaiterPinFailures(env.DB, tenantId, clientIp)
-        return jsonResponse({ ok: true, waiter })
+        const issued = await issueWaiterToken(tenantId, waiter, env)
+        return jsonResponse({
+          ok: true,
+          waiter,
+          token: issued.token,
+          expiresAt: issued.expiresAt,
+        })
       }
 
-      // GET /api/:tenantId/waiters (Solo Admin con X-Admin-Pin; nunca expone pin_hash)
+      // GET /api/:tenantId/waiters (Solo Admin Bearer; nunca expone pin_hash)
       if (resource === 'waiters' && segments.length === 3 && request.method === 'GET') {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
@@ -1449,7 +2596,7 @@ export default {
         return jsonResponse({ ok: true, waiters })
       }
 
-      // POST /api/:tenantId/waiters (Solo Admin con X-Admin-Pin)
+      // POST /api/:tenantId/waiters (Solo Admin Bearer; rechaza PIN duplicado 409 dentro del mismo comercio)
       if (resource === 'waiters' && segments.length === 3 && request.method === 'POST') {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
@@ -1463,16 +2610,6 @@ export default {
         }
         if (!WAITER_PIN_REGEX.test(cleanPin)) {
           return errorResponse('El PIN del mozo debe tener exactamente 4 dígitos numéricos.')
-        }
-
-        const matchesAdminPin = await verifyAdminPinValue(
-          cleanPin,
-          getExpectedAdminPin(tenant, env)
-        )
-        if (matchesAdminPin) {
-          return errorResponse(
-            'El PIN del mozo no puede coincidir con el PIN de administrador. Elegí otro.'
-          )
         }
 
         const pinHash = await hashWaiterPin(tenantId, cleanPin)
@@ -1503,7 +2640,7 @@ export default {
         return jsonResponse({ ok: true, waiter: created, waiters }, 201)
       }
 
-      // PATCH / DELETE /api/:tenantId/waiters/:waiterId (Solo Admin con X-Admin-Pin)
+      // PATCH / DELETE /api/:tenantId/waiters/:waiterId (Solo Admin Bearer)
       if (
         resource === 'waiters' &&
         segments.length === 4 &&
@@ -1568,34 +2705,29 @@ export default {
         return jsonResponse({ ok: true, waiter: updated, waiters })
       }
 
-      // GET /api/:tenantId/state (Admin incluye clubMembers; Mozo con X-Waiter-Pin siempre recibe clubMembers: [])
+      // GET /api/:tenantId/state (Admin Bearer incluye clubMembers; Mozo Bearer o público reciben clubMembers: [])
       if (resource === 'state' && segments.length === 3 && request.method === 'GET') {
-        const isAdmin = await hasValidAdminHeader(request, env, tenant)
-        if (!isAdmin) {
-          const waiterHeader = request.headers.get('X-Waiter-Pin')
-          if (waiterHeader && waiterHeader.trim().length > 0) {
-            const waiter = await findActiveWaiterByPin(env.DB, tenantId, waiterHeader)
-            if (!waiter) {
-              return jsonResponse(
-                { ok: false, error: 'PIN de mozo inválido o cuenta desactivada.' },
-                401
-              )
-            }
-          }
+        const authHeader = request.headers.get('Authorization')?.trim()
+        let isAdmin = false
+        if (authHeader) {
+          const staffAuth = await resolveStaffAuth(request, env, tenant)
+          if (!staffAuth.ok) return staffAuth.response
+          isAdmin = staffAuth.role === 'admin'
         }
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: isAdmin })
         return jsonResponse(state)
       }
 
-      // POST /api/:tenantId/orders (Precios 100% desde servidor + anti-duplicado < 3s + puntos loyaltyConfig)
+      // POST /api/:tenantId/orders (Catálogo y stock D1 + geofencing Haversine + anti-duplicado < 3s + puntos)
       if (resource === 'orders' && segments.length === 3 && request.method === 'POST') {
-        await ensureTenantInitialized(env.DB, tenant)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
         const body = await readJsonBody<{
           tableNumber?: unknown
           items?: unknown
           customerName?: unknown
           idempotencyKey?: unknown
           clubSessionToken?: unknown
+          geo?: unknown
         }>(request)
 
         if (!body) {
@@ -1609,9 +2741,19 @@ export default {
           )
         }
 
-        const priced = resolveAndPriceOrderItems(tenant, body.items)
+        const geoErr = await enforceGeofenceIfRequired(request, env, tenant, settingsRow, body.geo)
+        if (geoErr) return geoErr
+
+        const catalogMenu = await loadTenantMenuItems(env.DB, tenantId)
+        const priced = resolveAndPriceOrderItems(catalogMenu, body.items)
         if (!priced.ok) {
-          return errorResponse(priced.error, 400)
+          return errorResponse(
+            priced.error,
+            400,
+            priced.code
+              ? { code: priced.code, outOfStockItemIds: priced.outOfStockItemIds ?? [] }
+              : undefined
+          )
         }
 
         const nowMs = Date.now()
@@ -1782,14 +2924,15 @@ export default {
           items: priced.items,
           total: priced.total,
           status: 'new',
+          isClosed: false,
           createdAt: now,
           updatedAt: now,
           customerName: customerName ?? undefined,
           ...(pointsEarned !== undefined ? { pointsEarned } : {}),
         }
 
-        const isAdmin = await hasValidAdminHeader(request, env, tenant)
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+        const isAdmin = await hasValidAdminToken(request, env, tenant, settingsRow)
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: isAdmin })
         const responseBody = {
           ok: true,
           order,
@@ -1823,7 +2966,7 @@ export default {
       }
 
       // PATCH/POST/PUT /api/:tenantId/orders/:orderId/status
-      // Admin: cualquier estado válido | Mozo (X-Waiter-Pin): únicamente marcar 'delivered' guardando handled_by_waiter
+      // Admin Bearer: cualquier estado válido | Mozo Bearer: únicamente marcar 'delivered' guardando handled_by_waiter
       if (
         resource === 'orders' &&
         segments.length === 5 &&
@@ -1869,20 +3012,20 @@ export default {
           return errorResponse('Comanda no encontrada en este comercio.', 404)
         }
 
-        const state = await loadTenantState(env.DB, tenant, {
+        const state = await loadTenantState(env.DB, tenant, env, {
           includeClubMembers: staffAuth.role === 'admin',
         })
         return jsonResponse({ ok: true, state })
       }
 
-      // POST /api/:tenantId/salon/:tableNumber/call-waiter (Público, sin PIN)
+      // POST /api/:tenantId/salon/:tableNumber/call-waiter (Público + geofencing Haversine)
       if (
         resource === 'salon' &&
         segments.length === 5 &&
         segments[4] === 'call-waiter' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenant)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
         const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
         if (tableNumber === null) {
           return errorResponse(
@@ -1890,47 +3033,90 @@ export default {
           )
         }
 
-        const now = new Date().toISOString()
-        const alertId = `alert_${crypto.randomUUID()}`
-        const message = `Mesa ${tableNumber} está llamando al mozo`
-        const createdAlert: LiveAlert = {
-          id: alertId,
-          tenantId,
-          type: 'waiter',
-          tableNumber,
-          message,
-          createdAt: now,
-          acknowledged: false,
-        }
+        const body = await readJsonBody<{ geo?: unknown }>(request)
+        const geoErr = await enforceGeofenceIfRequired(request, env, tenant, settingsRow, body?.geo)
+        if (geoErr) return geoErr
 
-        await env.DB.batch([
-          env.DB.prepare(
-            `INSERT INTO tables_state (tenant_id, table_number, status, waiter_called_at, updated_at)
-             VALUES (?, ?, 'calling_waiter', ?, ?)
-             ON CONFLICT(tenant_id, table_number) DO UPDATE SET
-               status = 'calling_waiter',
-               waiter_called_at = excluded.waiter_called_at,
-               updated_at = excluded.updated_at`
-          ).bind(tenantId, tableNumber, now, now),
-          env.DB.prepare(
-            `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
-             VALUES (?, ?, 'waiter', ?, ?, 0, ?)`
-          ).bind(alertId, tenantId, tableNumber, message, now),
-        ])
-
-        const isAdmin = await hasValidAdminHeader(request, env, tenant)
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
-        return jsonResponse({ ok: true, alert: createdAlert, state })
+        return executeCallWaiter(env.DB, tenant, env, tableNumber, request)
       }
 
-      // POST /api/:tenantId/salon/:tableNumber/request-bill (Público, sin PIN)
+      // POST /api/:tenantId/salon/:tableNumber/request-bill (Público + geofencing Haversine + guarda payment_method en orders)
       if (
         resource === 'salon' &&
         segments.length === 5 &&
         segments[4] === 'request-bill' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenant)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        if (tableNumber === null) {
+          return errorResponse(
+            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+          )
+        }
+
+        const body = await readJsonBody<{ paymentMethod?: PaymentMethod; geo?: unknown }>(request)
+        const geoErr = await enforceGeofenceIfRequired(request, env, tenant, settingsRow, body?.geo)
+        if (geoErr) return geoErr
+
+        const paymentMethod: PaymentMethod =
+          body?.paymentMethod && VALID_PAYMENT_METHODS.has(body.paymentMethod)
+            ? body.paymentMethod
+            : 'transferencia'
+
+        return executeRequestBill(env.DB, tenant, env, tableNumber, paymentMethod, request)
+      }
+
+      // POST /api/:tenantId/tables/:tableNumber/alert (Alias público unificado waiter|bill + geofencing Haversine)
+      if (
+        resource === 'tables' &&
+        segments.length === 5 &&
+        segments[4] === 'alert' &&
+        request.method === 'POST'
+      ) {
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        if (tableNumber === null) {
+          return errorResponse(
+            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+          )
+        }
+
+        const body = await readJsonBody<{
+          type?: 'waiter' | 'bill'
+          paymentMethod?: PaymentMethod
+          geo?: unknown
+        }>(request)
+
+        const geoErr = await enforceGeofenceIfRequired(request, env, tenant, settingsRow, body?.geo)
+        if (geoErr) return geoErr
+
+        if (body?.type === 'bill') {
+          const paymentMethod: PaymentMethod =
+            body.paymentMethod && VALID_PAYMENT_METHODS.has(body.paymentMethod)
+              ? body.paymentMethod
+              : 'transferencia'
+          return executeRequestBill(env.DB, tenant, env, tableNumber, paymentMethod, request)
+        }
+
+        if (body?.type === 'waiter' || body?.type === undefined) {
+          return executeCallWaiter(env.DB, tenant, env, tableNumber, request)
+        }
+
+        return errorResponse('Tipo de alerta inválido. Usá "waiter" o "bill".')
+      }
+
+      // POST /api/:tenantId/tables/:tableNumber/close (Solo Admin Bearer; persiste payment_method en orders antes de cerrar)
+      if (
+        resource === 'tables' &&
+        segments.length === 5 &&
+        segments[4] === 'close' &&
+        request.method === 'POST'
+      ) {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        await ensureTenantInitialized(env.DB, tenant, env)
         const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
         if (tableNumber === null) {
           return errorResponse(
@@ -1939,46 +3125,15 @@ export default {
         }
 
         const body = await readJsonBody<{ paymentMethod?: PaymentMethod }>(request)
-        const paymentMethod: PaymentMethod =
+        const explicitPaymentMethod =
           body?.paymentMethod && VALID_PAYMENT_METHODS.has(body.paymentMethod)
             ? body.paymentMethod
-            : 'transferencia'
+            : undefined
 
-        const now = new Date().toISOString()
-        const alertId = `alert_${crypto.randomUUID()}`
-        const message = `Mesa ${tableNumber} pidió la cuenta (${PAYMENT_LABELS[paymentMethod]})`
-        const createdAlert: LiveAlert = {
-          id: alertId,
-          tenantId,
-          type: 'bill',
-          tableNumber,
-          message,
-          createdAt: now,
-          acknowledged: false,
-        }
-
-        await env.DB.batch([
-          env.DB.prepare(
-            `INSERT INTO tables_state (tenant_id, table_number, status, payment_method, bill_requested_at, updated_at)
-             VALUES (?, ?, 'requesting_bill', ?, ?, ?)
-             ON CONFLICT(tenant_id, table_number) DO UPDATE SET
-               status = 'requesting_bill',
-               payment_method = excluded.payment_method,
-               bill_requested_at = excluded.bill_requested_at,
-               updated_at = excluded.updated_at`
-          ).bind(tenantId, tableNumber, paymentMethod, now, now),
-          env.DB.prepare(
-            `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
-             VALUES (?, ?, 'bill', ?, ?, 0, ?)`
-          ).bind(alertId, tenantId, tableNumber, message, now),
-        ])
-
-        const isAdmin = await hasValidAdminHeader(request, env, tenant)
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
-        return jsonResponse({ ok: true, alert: createdAlert, state })
+        return executeCloseTable(env.DB, tenant, env, tableNumber, explicitPaymentMethod)
       }
 
-      // PATCH/POST/PUT /api/:tenantId/tables/:tableNumber (100% Protegido con X-Admin-Pin)
+      // PATCH/POST/PUT /api/:tenantId/tables/:tableNumber (100% Protegido con Admin Bearer)
       if (
         resource === 'tables' &&
         segments.length === 4 &&
@@ -1987,7 +3142,7 @@ export default {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenant)
+        await ensureTenantInitialized(env.DB, tenant, env)
         const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
         if (tableNumber === null) {
           return errorResponse(
@@ -2015,69 +3170,28 @@ export default {
                 ? 'close_table'
                 : 'mark_attended')
 
-        const now = new Date().toISOString()
-        let createdAlert: LiveAlert | undefined
-
         if (action === 'call_waiter') {
-          const alertId = `alert_${crypto.randomUUID()}`
-          const message = `Mesa ${tableNumber} está llamando al mozo`
-          createdAlert = {
-            id: alertId,
-            tenantId,
-            type: 'waiter',
-            tableNumber,
-            message,
-            createdAt: now,
-            acknowledged: false,
-          }
+          return executeCallWaiter(env.DB, tenant, env, tableNumber, request)
+        }
 
-          await env.DB.batch([
-            env.DB.prepare(
-              `INSERT INTO tables_state (tenant_id, table_number, status, waiter_called_at, updated_at)
-               VALUES (?, ?, 'calling_waiter', ?, ?)
-               ON CONFLICT(tenant_id, table_number) DO UPDATE SET
-                 status = 'calling_waiter',
-                 waiter_called_at = excluded.waiter_called_at,
-                 updated_at = excluded.updated_at`
-            ).bind(tenantId, tableNumber, now, now),
-            env.DB.prepare(
-              `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
-               VALUES (?, ?, 'waiter', ?, ?, 0, ?)`
-            ).bind(alertId, tenantId, tableNumber, message, now),
-          ])
-        } else if (action === 'request_bill') {
+        if (action === 'request_bill') {
           const paymentMethod: PaymentMethod =
             body.paymentMethod && VALID_PAYMENT_METHODS.has(body.paymentMethod)
               ? body.paymentMethod
               : 'transferencia'
-          const alertId = `alert_${crypto.randomUUID()}`
-          const message = `Mesa ${tableNumber} pidió la cuenta (${PAYMENT_LABELS[paymentMethod]})`
-          createdAlert = {
-            id: alertId,
-            tenantId,
-            type: 'bill',
-            tableNumber,
-            message,
-            createdAt: now,
-            acknowledged: false,
-          }
+          return executeRequestBill(env.DB, tenant, env, tableNumber, paymentMethod, request)
+        }
 
-          await env.DB.batch([
-            env.DB.prepare(
-              `INSERT INTO tables_state (tenant_id, table_number, status, payment_method, bill_requested_at, updated_at)
-               VALUES (?, ?, 'requesting_bill', ?, ?, ?)
-               ON CONFLICT(tenant_id, table_number) DO UPDATE SET
-                 status = 'requesting_bill',
-                 payment_method = excluded.payment_method,
-                 bill_requested_at = excluded.bill_requested_at,
-                 updated_at = excluded.updated_at`
-            ).bind(tenantId, tableNumber, paymentMethod, now, now),
-            env.DB.prepare(
-              `INSERT INTO live_alerts (id, tenant_id, type, table_number, message, acknowledged, created_at)
-               VALUES (?, ?, 'bill', ?, ?, 0, ?)`
-            ).bind(alertId, tenantId, tableNumber, message, now),
-          ])
-        } else if (action === 'mark_attended') {
+        if (action === 'close_table') {
+          const explicitPaymentMethod =
+            body.paymentMethod && VALID_PAYMENT_METHODS.has(body.paymentMethod)
+              ? body.paymentMethod
+              : undefined
+          return executeCloseTable(env.DB, tenant, env, tableNumber, explicitPaymentMethod)
+        }
+
+        if (action === 'mark_attended') {
+          const now = new Date().toISOString()
           const openRow = await env.DB.prepare(
             'SELECT COUNT(*) AS cnt FROM orders WHERE tenant_id = ? AND table_number = ? AND is_closed = 0'
           )
@@ -2098,36 +3212,15 @@ export default {
               'UPDATE live_alerts SET acknowledged = 1 WHERE tenant_id = ? AND table_number = ?'
             ).bind(tenantId, tableNumber),
           ])
-        } else if (action === 'close_table') {
-          await env.DB.batch([
-            env.DB.prepare(
-              `UPDATE orders
-               SET status = 'delivered', is_closed = 1, updated_at = ?
-               WHERE tenant_id = ? AND table_number = ? AND is_closed = 0`
-            ).bind(now, tenantId, tableNumber),
-            env.DB.prepare(
-              `INSERT INTO tables_state (tenant_id, table_number, status, payment_method, waiter_called_at, bill_requested_at, updated_at)
-               VALUES (?, ?, 'free', NULL, NULL, NULL, ?)
-               ON CONFLICT(tenant_id, table_number) DO UPDATE SET
-                 status = 'free',
-                 payment_method = NULL,
-                 waiter_called_at = NULL,
-                 bill_requested_at = NULL,
-                 updated_at = excluded.updated_at`
-            ).bind(tenantId, tableNumber, now),
-            env.DB.prepare(
-              'UPDATE live_alerts SET acknowledged = 1 WHERE tenant_id = ? AND table_number = ?'
-            ).bind(tenantId, tableNumber),
-          ])
-        } else {
-          return errorResponse('Acción de mesa no soportada.')
+
+          const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
+          return jsonResponse({ ok: true, state })
         }
 
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
-        return jsonResponse({ ok: true, alert: createdAlert, state })
+        return errorResponse('Acción de mesa no soportada.')
       }
 
-      // POST /api/:tenantId/club/send-code (Rate limit 3 cada 10 min por email/IP + invalida códigos previos)
+      // POST /api/:tenantId/club/send-code (Rate limit 3/10min email, 15/10min IP + demoCode solo si ALLOW_OTP_DEMO_FALLBACK==='true')
       if (
         resource === 'club' &&
         segments.length === 4 &&
@@ -2158,15 +3251,15 @@ export default {
         }
 
         const nowMs = Date.now()
-        const emailLimitKey = `otp_email:${tenantId}:${normalizedEmail}`
-        const ipLimitKey = `otp_ip:${tenantId}:${clientIp}`
+        const emailLimitKey = `otp_send_email:${tenantId}:${normalizedEmail}`
+        const ipLimitKey = `otp_send_ip:${tenantId}:${clientIp}`
 
         const [emailLimit, ipLimit] = await Promise.all([
           checkSlidingWindowLimit(
             env.DB,
             tenantId,
             emailLimitKey,
-            OTP_SEND_MAX_PER_WINDOW,
+            OTP_SEND_MAX_PER_EMAIL,
             OTP_SEND_WINDOW_MS,
             nowMs
           ),
@@ -2174,7 +3267,7 @@ export default {
             env.DB,
             tenantId,
             ipLimitKey,
-            OTP_SEND_MAX_PER_WINDOW,
+            OTP_SEND_MAX_PER_IP,
             OTP_SEND_WINDOW_MS,
             nowMs
           ),
@@ -2183,12 +3276,15 @@ export default {
         if (!emailLimit.allowed || !ipLimit.allowed) {
           const retryAfter = Math.max(emailLimit.retryAfterSeconds, ipLimit.retryAfterSeconds)
           const mins = Math.max(1, Math.ceil(retryAfter / 60))
+          const limitLabel = !emailLimit.allowed
+            ? `máx. ${OTP_SEND_MAX_PER_EMAIL} códigos cada 10 minutos por correo`
+            : `máx. ${OTP_SEND_MAX_PER_IP} envíos cada 10 minutos desde esta red`
           return jsonResponse(
             {
               ok: false,
               sent: false,
               retryAfterSeconds: retryAfter,
-              error: `Límite de envíos alcanzado (máx. ${OTP_SEND_MAX_PER_WINDOW} códigos cada 10 minutos). Probá en ${mins} ${mins === 1 ? 'minuto' : 'minutos'}.`,
+              error: `Límite de envíos alcanzado (${limitLabel}). Probá en ${mins} ${mins === 1 ? 'minuto' : 'minutos'}.`,
             },
             429,
             { 'Retry-After': String(retryAfter) }
@@ -2241,13 +3337,35 @@ export default {
           ),
         ])
 
+        const allowOtpDemoFallback = env.ALLOW_OTP_DEMO_FALLBACK === 'true'
+        const buildOtpFallbackResponse = (fallbackReason: string): Response => {
+          if (allowOtpDemoFallback) {
+            return jsonResponse({
+              ok: true,
+              sent: false,
+              demoCode: code,
+              expiresInMinutes: OTP_EXPIRY_MINUTES,
+              fallbackReason,
+            })
+          }
+          return jsonResponse(
+            {
+              ok: false,
+              sent: false,
+              fallbackReason,
+              error:
+                'No pudimos enviar el código por correo en este momento. Intentá nuevamente en unos minutos.',
+            },
+            503
+          )
+        }
+
         const emailHtml = buildOtpEmailHtml(tenant, cleanName, code)
         const appsScriptUrl =
           typeof env.APPS_SCRIPT_MAIL_URL === 'string' ? env.APPS_SCRIPT_MAIL_URL.trim() : ''
-        const runtimeEnv = env as WorkerEnv
         const appsScriptSecret =
-          typeof runtimeEnv.APPS_SCRIPT_MAIL_SECRET === 'string'
-            ? runtimeEnv.APPS_SCRIPT_MAIL_SECRET.trim()
+          typeof env.APPS_SCRIPT_MAIL_SECRET === 'string'
+            ? env.APPS_SCRIPT_MAIL_SECRET.trim()
             : ''
 
         if (appsScriptUrl && appsScriptSecret) {
@@ -2356,13 +3474,7 @@ export default {
               })
             )
 
-            return jsonResponse({
-              ok: true,
-              sent: false,
-              demoCode: code,
-              expiresInMinutes: OTP_EXPIRY_MINUTES,
-              fallbackReason: 'sandbox_recipient',
-            })
+            return buildOtpFallbackResponse('sandbox_recipient')
           } catch (fetchErr) {
             console.log(
               JSON.stringify({
@@ -2371,13 +3483,7 @@ export default {
                 reason: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
               })
             )
-            return jsonResponse({
-              ok: true,
-              sent: false,
-              demoCode: code,
-              expiresInMinutes: OTP_EXPIRY_MINUTES,
-              fallbackReason: 'sandbox_recipient',
-            })
+            return buildOtpFallbackResponse('sandbox_recipient')
           }
         }
 
@@ -2385,16 +3491,11 @@ export default {
           JSON.stringify({
             event: 'otp_demo_fallback',
             tenantId,
+            demoAllowed: allowOtpDemoFallback,
             reason: appsScriptUrl && !appsScriptSecret ? 'missing_apps_script_secret' : 'no_mail_provider',
           })
         )
-        return jsonResponse({
-          ok: true,
-          sent: false,
-          demoCode: code,
-          expiresInMinutes: OTP_EXPIRY_MINUTES,
-          fallbackReason: 'no_api_key',
-        })
+        return buildOtpFallbackResponse('no_api_key')
       }
 
       // POST /api/:tenantId/club/verify-code (Máx 5 intentos fallidos por código + bono welcomeBonusPoints)
@@ -2404,7 +3505,7 @@ export default {
         segments[3] === 'verify-code' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenant)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
         const body = await readJsonBody<{ email?: string; code?: string }>(request)
         const normalizedEmail = (body?.email ?? '').trim().toLowerCase()
         const cleanCode = (body?.code ?? '').replace(/\D/g, '').trim()
@@ -2568,8 +3669,8 @@ export default {
           return errorResponse('No se pudo cargar el perfil del socio.', 500)
         }
 
-        const isAdmin = await hasValidAdminHeader(request, env, tenant)
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+        const isAdmin = await hasValidAdminToken(request, env, tenant, settingsRow)
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: isAdmin })
         return jsonResponse({
           ok: true,
           sessionToken,
@@ -2608,19 +3709,20 @@ export default {
         })
       }
 
-      // POST /api/:tenantId/club/redeem (Canje atómico con bloqueo anti-doble toque + $0 sin suma de puntos)
+      // POST /api/:tenantId/club/redeem (Canje atómico + geofencing Haversine + bloqueo anti-doble toque)
       if (
         resource === 'club' &&
         segments.length === 4 &&
         segments[3] === 'redeem' &&
         request.method === 'POST'
       ) {
-        await ensureTenantInitialized(env.DB, tenant)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
         const body = await readJsonBody<{
           sessionToken?: string
           rewardId?: string
           tableNumber?: unknown
           idempotencyKey?: unknown
+          geo?: unknown
         }>(request)
 
         const sessionToken =
@@ -2643,6 +3745,9 @@ export default {
         if (!memberRow) {
           return jsonResponse({ ok: false, error: 'Sesión expirada' }, 401)
         }
+
+        const geoErr = await enforceGeofenceIfRequired(request, env, tenant, settingsRow, body?.geo)
+        if (geoErr) return geoErr
 
         const rewardId = typeof body?.rewardId === 'string' ? body.rewardId.trim() : ''
         const reward = tenant.loyaltyConfig.rewards.find((r) => r.id === rewardId)
@@ -2821,6 +3926,7 @@ export default {
           items: [rewardItem],
           total: 0,
           status: 'new',
+          isClosed: false,
           createdAt: now,
           updatedAt: now,
           customerName: memberRow.name,
@@ -2835,8 +3941,8 @@ export default {
               last_visit_at: now,
             })
 
-        const isAdmin = await hasValidAdminHeader(request, env, tenant)
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+        const isAdmin = await hasValidAdminToken(request, env, tenant, settingsRow)
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: isAdmin })
 
         if (idempotencyKey) {
           const idemKey = `redeem_idem:${tenantId}:${memberRow.id}:${idempotencyKey}`
@@ -2866,7 +3972,7 @@ export default {
         )
       }
 
-      // GET /api/:tenantId/club/members (Protegido con X-Admin-Pin)
+      // GET /api/:tenantId/club/members (Solo Admin Bearer)
       if (
         resource === 'club' &&
         segments.length === 4 &&
@@ -2876,7 +3982,7 @@ export default {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenant)
+        await ensureTenantInitialized(env.DB, tenant, env)
         const membersRes = await env.DB.prepare(
           'SELECT * FROM club_members WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 200'
         )
@@ -2887,7 +3993,7 @@ export default {
         return jsonResponse({ ok: true, members })
       }
 
-      // POST /api/:tenantId/club/members/:memberId/points (Protegido con X-Admin-Pin)
+      // POST /api/:tenantId/club/members/:memberId/points (Solo Admin Bearer)
       if (
         resource === 'club' &&
         segments.length === 6 &&
@@ -2898,10 +4004,14 @@ export default {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenant)
+        await ensureTenantInitialized(env.DB, tenant, env)
         const memberId = decodeURIComponent(segments[4])
         const body = await readJsonBody<{ pointsDelta?: unknown; reason?: string }>(request)
-        if (typeof body?.pointsDelta !== 'number' || !Number.isInteger(body.pointsDelta) || body.pointsDelta === 0) {
+        if (
+          typeof body?.pointsDelta !== 'number' ||
+          !Number.isInteger(body.pointsDelta) ||
+          body.pointsDelta === 0
+        ) {
           return errorResponse('Indicá una cantidad entera válida de puntos para ajustar.')
         }
 
@@ -2935,7 +4045,7 @@ export default {
           .bind(memberId, tenantId)
           .first<ClubMemberRow>()
 
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
         return jsonResponse({
           ok: true,
           member: updatedRow ? mapClubMemberRow(updatedRow) : undefined,
@@ -2943,9 +4053,9 @@ export default {
         })
       }
 
-      // POST /api/:tenantId/club (endpoint legacy compatible; add_points protegido con X-Admin-Pin)
+      // POST /api/:tenantId/club (endpoint legacy compatible; add_points protegido con Admin Bearer)
       if (resource === 'club' && segments.length === 3 && request.method === 'POST') {
-        await ensureTenantInitialized(env.DB, tenant)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
         const body = await readJsonBody<{
           action?: 'register' | 'add_points'
           name?: string
@@ -2984,7 +4094,7 @@ export default {
             return errorResponse('Socio no encontrado en este comercio.', 404)
           }
 
-          const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
+          const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
           return jsonResponse({ ok: true, state })
         }
 
@@ -3006,9 +4116,9 @@ export default {
           (m) => m.whatsapp.replace(/\D/g, '') === waDigits
         )
 
-        const isAdmin = await hasValidAdminHeader(request, env, tenant)
+        const isAdmin = await hasValidAdminToken(request, env, tenant, settingsRow)
         if (existing) {
-          const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+          const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: isAdmin })
           return jsonResponse({ member: mapClubMemberRow(existing), state })
         }
 
@@ -3046,14 +4156,14 @@ export default {
           .bind(memberId, tenantId)
           .first<ClubMemberRow>()
 
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: isAdmin })
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: isAdmin })
         return jsonResponse(
           { member: createdRow ? mapClubMemberRow(createdRow) : undefined, state },
           201
         )
       }
 
-      // POST /api/:tenantId/alerts/ack (Admin con X-Admin-Pin o Mozo activo con X-Waiter-Pin)
+      // POST /api/:tenantId/alerts/ack (Admin Bearer o Mozo Bearer activo)
       if (
         resource === 'alerts' &&
         segments.length === 4 &&
@@ -3132,19 +4242,19 @@ export default {
             .run()
         }
 
-        const state = await loadTenantState(env.DB, tenant, {
+        const state = await loadTenantState(env.DB, tenant, env, {
           includeClubMembers: staffAuth.role === 'admin',
         })
         return jsonResponse({ ok: true, state })
       }
 
-      // POST /api/:tenantId/reset (Protegido con X-Admin-Pin)
+      // POST /api/:tenantId/reset (Solo Admin Bearer)
       if (resource === 'reset' && segments.length === 3 && request.method === 'POST') {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
         await seedTenantDemo(env.DB, tenant)
-        const state = await loadTenantState(env.DB, tenant, { includeClubMembers: true })
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
         return jsonResponse({ ok: true, state })
       }
 

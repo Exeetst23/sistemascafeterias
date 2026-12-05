@@ -10,17 +10,22 @@ import {
 } from 'motion/react'
 import {
   ArrowUpRight,
+  Ban,
   BellRing,
   CheckCircle2,
   Gift,
   Heart,
+  Loader2,
   MapPin,
+  MapPinOff,
   PawPrint,
   Plus,
   Receipt,
+  RotateCcw,
   ShoppingBag,
   Sparkles,
   UtensilsCrossed,
+  X,
 } from 'lucide-react'
 import { TenantLogo } from '@/components/TenantLogo'
 import { BillDrawer } from '@/components/client/BillDrawer'
@@ -32,12 +37,14 @@ import { VirtualWaiterModal } from '@/components/client/VirtualWaiterModal'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useTenantRealtime } from '@/hooks/useTenantRealtime'
+import { requestCurrentPosition } from '@/lib/geolocation'
 import { cn, formatARS } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
 import type {
   CartItem,
   ClubMember,
   ClubSession,
+  GeoCoords,
   MenuCategoryId,
   MenuItem,
   PaymentMethod,
@@ -121,8 +128,15 @@ export function ClientMenuPage() {
   const [callingWaiter, setCallingWaiter] = useState(false)
   const [requestingBill, setRequestingBill] = useState(false)
   const [billError, setBillError] = useState<string | null>(null)
+  const [billIsGeofenceError, setBillIsGeofenceError] = useState(false)
   const [isSubmittingOrder, setIsSubmittingOrder] = useState(false)
   const [cartError, setCartError] = useState<string | null>(null)
+  const [cartGeofenceError, setCartGeofenceError] = useState<string | null>(null)
+  const [waiterGeofenceError, setWaiterGeofenceError] = useState<string | null>(null)
+  const [geofenceLoadingTarget, setGeofenceLoadingTarget] = useState<
+    'order' | 'waiter' | 'bill' | null
+  >(null)
+  const [outOfStockItemIds, setOutOfStockItemIds] = useState<string[]>([])
   const [toast, setToast] = useState<string | null>(null)
 
   const [cartBarScope, animateCartBar] = useAnimate()
@@ -199,8 +213,45 @@ export function ClientMenuPage() {
     prevTableStatusRef.current = tableState?.status
   }, [tableState?.status])
 
+  const requireGeofence = Boolean(state.settings?.requireGeofence)
+  const geofenceRadiusMeters = state.settings?.location?.radiusMeters ?? 150
+
+  useEffect(() => {
+    if (!requireGeofence) {
+      setWaiterGeofenceError(null)
+      setCartGeofenceError(null)
+      setBillIsGeofenceError(false)
+    }
+  }, [requireGeofence])
+
+  const liveMenu = useMemo<MenuItem[]>(
+    () => (state.menu && state.menu.length > 0 ? state.menu : tenant.menu),
+    [state.menu, tenant.menu]
+  )
+
+  const effectiveTenant = useMemo(
+    () => ({
+      ...tenant,
+      menu: liveMenu,
+    }),
+    [tenant, liveMenu]
+  )
+
+  const waiterAiTenant = useMemo(
+    () => ({
+      ...effectiveTenant,
+      menu: liveMenu.filter((item) => item.inStock !== false),
+    }),
+    [effectiveTenant, liveMenu]
+  )
+
+  const activeSelectedProduct = useMemo(() => {
+    if (!selectedProduct) return null
+    return liveMenu.find((item) => item.id === selectedProduct.id) ?? selectedProduct
+  }, [selectedProduct, liveMenu])
+
   const tableOrders = useMemo(
-    () => state.orders.filter((o) => o.tableNumber === tableNumber),
+    () => state.orders.filter((o) => o.tableNumber === tableNumber && !o.isClosed),
     [state.orders, tableNumber]
   )
 
@@ -223,12 +274,12 @@ export function ClientMenuPage() {
   }, [hasActiveTableActivity])
 
   const filteredMenu = useMemo(() => {
-    return tenant.menu.filter((item) => {
+    return effectiveTenant.menu.filter((item) => {
       const catOk = activeCategory === 'all' || item.category === activeCategory
-      const taccOk = !onlySinTacc || item.badges.includes('Sin TACC')
+      const taccOk = !onlySinTacc || (item.badges ?? []).includes('Sin TACC')
       return catOk && taccOk
     })
-  }, [tenant.menu, activeCategory, onlySinTacc])
+  }, [effectiveTenant.menu, activeCategory, onlySinTacc])
 
   const groupedSections = useMemo(() => {
     let runningIndex = 0
@@ -266,9 +317,41 @@ export function ClientMenuPage() {
     prevCartCountRef.current = cartCount
   }, [cartCount, animateCartBar, cartBarScope, prefersReducedMotion])
 
+  const formatOutOfGeofenceMessage = (res: {
+    error?: string
+    distanceMeters?: number
+    radiusMeters?: number
+  }): string => {
+    if (res.error && res.error.trim().length > 0) return res.error
+    const radius = res.radiusMeters ?? geofenceRadiusMeters
+    if (typeof res.distanceMeters === 'number' && Number.isFinite(res.distanceMeters)) {
+      return `Estás fuera del radio del local (${Math.round(res.distanceMeters)} m · máximo ${radius} m). Solo podés enviar pedidos o llamar al mozo estando en ${tenant.name}.`
+    }
+    return `Necesitás estar dentro del radio de ${radius} m de ${tenant.name} para continuar.`
+  }
+
+  const resolveTableGeo = async (
+    target: 'order' | 'waiter' | 'bill'
+  ): Promise<{ ok: true; geo?: GeoCoords } | { ok: false; message: string }> => {
+    if (!requireGeofence) {
+      return { ok: true, geo: undefined }
+    }
+    setGeofenceLoadingTarget(target)
+    try {
+      const geoResult = await requestCurrentPosition(8000)
+      if (!geoResult.ok) {
+        return { ok: false, message: geoResult.message }
+      }
+      return { ok: true, geo: geoResult.coords }
+    } finally {
+      setGeofenceLoadingTarget((current) => (current === target ? null : current))
+    }
+  }
+
   const handleAddToCart = (incoming: CartItem) => {
     orderIdempotencyKeyRef.current = null
     setCartError(null)
+    setCartGeofenceError(null)
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.cartKey === incoming.cartKey)
       if (idx >= 0) {
@@ -283,6 +366,7 @@ export function ClientMenuPage() {
 
   const handleQuickAdd = (item: MenuItem, e: React.MouseEvent) => {
     e.stopPropagation()
+    if (item.inStock === false) return
     if (item.customizationGroups && item.customizationGroups.length > 0) {
       setSelectedProduct(item)
       return
@@ -302,6 +386,7 @@ export function ClientMenuPage() {
   const handleUpdateQty = (cartKey: string, delta: number) => {
     orderIdempotencyKeyRef.current = null
     setCartError(null)
+    setCartGeofenceError(null)
     setCart((prev) =>
       prev
         .map((item) =>
@@ -314,36 +399,76 @@ export function ClientMenuPage() {
   const handleRemoveItem = (cartKey: string) => {
     orderIdempotencyKeyRef.current = null
     setCartError(null)
-    setCart((prev) => prev.filter((item) => item.cartKey !== cartKey))
+    setCartGeofenceError(null)
+    setCart((prev) => {
+      const next = prev.filter((item) => item.cartKey !== cartKey)
+      const remainingIds = new Set(next.map((item) => item.menuItemId))
+      setOutOfStockItemIds((ids) => ids.filter((id) => remainingIds.has(id)))
+      return next
+    })
   }
 
   const handleSubmitOrder = async (customerName?: string) => {
     if (cart.length === 0 || isSubmittingOrderRef.current) return
+
+    const liveOutOfStockIds = cart
+      .filter((cartItem) => liveMenu.find((m) => m.id === cartItem.menuItemId)?.inStock === false)
+      .map((cartItem) => cartItem.menuItemId)
+
+    if (liveOutOfStockIds.length > 0) {
+      setOutOfStockItemIds(liveOutOfStockIds)
+      setCartError('Uno o más productos de tu carrito se quedaron sin stock por hoy.')
+      return
+    }
+
     isSubmittingOrderRef.current = true
     setIsSubmittingOrder(true)
     setCartError(null)
-
-    if (!orderIdempotencyKeyRef.current) {
-      orderIdempotencyKeyRef.current =
-        typeof crypto !== 'undefined' && 'randomUUID' in crypto
-          ? `ord_${crypto.randomUUID().slice(0, 14)}`
-          : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-    }
+    setCartGeofenceError(null)
+    setOutOfStockItemIds([])
 
     const itemsToSubmit = cart
-    const idempotencyKey = orderIdempotencyKeyRef.current
 
     try {
+      const geoCheck = await resolveTableGeo('order')
+      if (!geoCheck.ok) {
+        setCartGeofenceError(geoCheck.message)
+        return
+      }
+
+      if (!orderIdempotencyKeyRef.current) {
+        orderIdempotencyKeyRef.current =
+          typeof crypto !== 'undefined' && 'randomUUID' in crypto
+            ? `ord_${crypto.randomUUID().slice(0, 14)}`
+            : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+      }
+      const idempotencyKey = orderIdempotencyKeyRef.current
+
       const result = await realtimeStore.submitOrder(
         tenant.id,
         tableNumber,
         itemsToSubmit,
         customerName || currentMember?.name,
-        idempotencyKey
+        idempotencyKey,
+        geoCheck.geo
       )
 
       if (!result.ok) {
-        // Nunca perder el carrito ante error de red o rechazo temporal
+        // Nunca perder el carrito ante error de red, stock o geocerca
+        if (result.code === 'OUT_OF_GEOFENCE') {
+          setCartGeofenceError(formatOutOfGeofenceMessage(result))
+          return
+        }
+        if (result.code === 'OUT_OF_STOCK') {
+          if (result.outOfStockItemIds && result.outOfStockItemIds.length > 0) {
+            setOutOfStockItemIds(result.outOfStockItemIds)
+          }
+          setCartError(
+            result.error ||
+              'Uno o más productos de tu carrito están sin stock por hoy. Quitalos para continuar.'
+          )
+          return
+        }
         setCartError(
           result.error ||
             'No pudimos confirmar el pedido con la barra. Tu carrito sigue guardado: tocá para reintentar.'
@@ -353,6 +478,8 @@ export function ClientMenuPage() {
 
       // Éxito confirmado por el servidor: recién ahí limpiar carrito y cerrar drawer
       orderIdempotencyKeyRef.current = null
+      setOutOfStockItemIds([])
+      setCartGeofenceError(null)
       setCart([])
       setCartOpen(false)
 
@@ -385,12 +512,24 @@ export function ClientMenuPage() {
   const handleCallWaiter = async () => {
     if (waiterCooldown > 0 || callingWaiter) return
     setCallingWaiter(true)
+    setWaiterGeofenceError(null)
     try {
-      const res = await realtimeStore.callWaiter(tenant.id, tableNumber)
+      const geoCheck = await resolveTableGeo('waiter')
+      if (!geoCheck.ok) {
+        setWaiterGeofenceError(geoCheck.message)
+        return
+      }
+
+      const res = await realtimeStore.callWaiter(tenant.id, tableNumber, geoCheck.geo)
       if (!res.ok) {
+        if (res.code === 'OUT_OF_GEOFENCE') {
+          setWaiterGeofenceError(formatOutOfGeofenceMessage(res))
+          return
+        }
         setToast(res.error || 'Sin señal para avisar al mozo. Intentá nuevamente.')
         return
       }
+      setWaiterGeofenceError(null)
       setWaiterCooldown(WAITER_COOLDOWN_SECONDS)
       setToast(`Mozo en camino a la Mesa ${tableNumber}`)
     } finally {
@@ -402,14 +541,35 @@ export function ClientMenuPage() {
     if (requestingBill) return
     setRequestingBill(true)
     setBillError(null)
+    setBillIsGeofenceError(false)
     try {
-      const res = await realtimeStore.requestBill(tenant.id, tableNumber, method)
+      const geoCheck = await resolveTableGeo('bill')
+      if (!geoCheck.ok) {
+        setBillIsGeofenceError(true)
+        setBillError(geoCheck.message)
+        return
+      }
+
+      const res = await realtimeStore.requestBill(
+        tenant.id,
+        tableNumber,
+        method,
+        geoCheck.geo
+      )
       if (!res.ok) {
+        if (res.code === 'OUT_OF_GEOFENCE') {
+          setBillIsGeofenceError(true)
+          setBillError(formatOutOfGeofenceMessage(res))
+          return
+        }
+        setBillIsGeofenceError(false)
         setBillError(
           res.error || 'Sin señal para pedir la cuenta. Intentá de nuevo en unos segundos.'
         )
         return
       }
+      setBillError(null)
+      setBillIsGeofenceError(false)
       setBillOpen(false)
       setToast(`Cuenta solicitada · Mesa ${tableNumber}`)
     } finally {
@@ -567,6 +727,62 @@ export function ClientMenuPage() {
           )}
         </AnimatePresence>
 
+        {/* Aviso de geolocalización cuando falla Llamar al mozo */}
+        <AnimatePresence initial={false}>
+          {waiterGeofenceError && !cartOpen && !billOpen && (
+            <motion.div
+              key="waiter-geofence-banner"
+              data-testid="geofence-alert-banner"
+              role="alert"
+              initial={{ opacity: 0, y: -8, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.98 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+              className="mx-4 mt-3 rounded-xl border border-destructive/35 bg-bill-soft px-3.5 py-3 space-y-2 text-xs text-destructive"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0">
+                  <MapPinOff className="size-4 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-semibold text-destructive">
+                      Validación GPS en mesa
+                    </p>
+                    <p className="font-medium leading-relaxed text-destructive/95">
+                      {waiterGeofenceError}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWaiterGeofenceError(null)}
+                  aria-label="Cerrar aviso de ubicación"
+                  className="size-8 -mr-1.5 -mt-1.5 shrink-0 rounded-full flex items-center justify-center text-destructive/75 hover:bg-destructive/10 hover:text-destructive transition-colors cursor-pointer"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pl-6">
+                <button
+                  type="button"
+                  disabled={callingWaiter}
+                  onClick={() => void handleCallWaiter()}
+                  className="inline-flex min-h-8 items-center gap-1 rounded-full border border-destructive/35 bg-card px-3 py-1 text-[11px] font-semibold text-destructive hover:bg-destructive hover:text-destructive-foreground transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="size-3" />
+                  Reintentar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWaiterGeofenceError(null)}
+                  className="inline-flex min-h-8 items-center rounded-full px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                >
+                  Cerrar
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* Acciones Rápidas de Salón + Club + Mozo IA */}
         <section className="px-4 pt-3.5 pb-2 space-y-2.5" aria-label="Acciones de salón">
           <div className="grid grid-cols-2 gap-2.5">
@@ -577,9 +793,9 @@ export function ClientMenuPage() {
               whileTap={waiterCooldown > 0 || callingWaiter ? undefined : { scale: 0.96 }}
               transition={TACTILE_SPRING}
               className={cn(
-                'relative overflow-hidden flex min-h-12 items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs sm:text-sm font-semibold transition-colors cursor-pointer',
+                'relative overflow-hidden flex min-h-12 items-center justify-center gap-2 rounded-xl border px-3 py-3 text-xs sm:text-sm font-semibold transition-colors cursor-pointer disabled:cursor-default',
                 waiterCooldown > 0
-                  ? 'border-status-waiter/55 bg-waiter-soft text-foreground cursor-default'
+                  ? 'border-status-waiter/55 bg-waiter-soft text-foreground'
                   : 'border-border bg-card text-foreground hover:border-primary/40 hover:bg-subtle/60'
               )}
             >
@@ -590,29 +806,37 @@ export function ClientMenuPage() {
                     <span aria-hidden="true" className="radar-ring radar-ring-delayed" />
                   </>
                 )}
-                <motion.span
-                  animate={
-                    waiterCooldown > 0
-                      ? { rotate: [0, -14, 14, -8, 8, 0] }
-                      : { rotate: 0 }
-                  }
-                  transition={
-                    waiterCooldown > 0
-                      ? { duration: 0.65, repeat: Infinity, repeatDelay: 1.5 }
-                      : { duration: 0.15 }
-                  }
-                  className="relative z-10 inline-flex items-center justify-center"
-                >
-                  <BellRing
-                    className={cn(
-                      'size-4 shrink-0',
-                      waiterCooldown > 0 ? 'text-primary' : 'text-secondary'
-                    )}
-                  />
-                </motion.span>
+                {geofenceLoadingTarget === 'waiter' || callingWaiter ? (
+                  <Loader2 className="relative z-10 size-4 animate-spin text-primary shrink-0" />
+                ) : (
+                  <motion.span
+                    animate={
+                      waiterCooldown > 0
+                        ? { rotate: [0, -14, 14, -8, 8, 0] }
+                        : { rotate: 0 }
+                    }
+                    transition={
+                      waiterCooldown > 0
+                        ? { duration: 0.65, repeat: Infinity, repeatDelay: 1.5 }
+                        : { duration: 0.15 }
+                    }
+                    className="relative z-10 inline-flex items-center justify-center"
+                  >
+                    <BellRing
+                      className={cn(
+                        'size-4 shrink-0',
+                        waiterCooldown > 0 ? 'text-primary' : 'text-secondary'
+                      )}
+                    />
+                  </motion.span>
+                )}
               </span>
               <span className="relative z-10 truncate">
-                {waiterCooldown > 0 ? `Mozo en camino (${waiterCooldown}s)` : 'Llamar al mozo'}
+                {geofenceLoadingTarget === 'waiter'
+                  ? 'Verificando GPS…'
+                  : waiterCooldown > 0
+                    ? `Mozo en camino (${waiterCooldown}s)`
+                    : 'Llamar al mozo'}
               </span>
             </motion.button>
 
@@ -620,6 +844,7 @@ export function ClientMenuPage() {
               type="button"
               onClick={() => {
                 setBillError(null)
+                setBillIsGeofenceError(false)
                 setBillOpen(true)
               }}
               whileTap={{ scale: 0.96 }}
@@ -806,6 +1031,9 @@ export function ClientMenuPage() {
                 <div className="divide-y divide-border/80">
                   {section.items.map((item, itemIdx) => {
                     const globalIdx = section.startIndex + itemIdx
+                    const isOutOfStock = item.inStock === false
+                    const itemBadges = item.badges ?? []
+
                     return (
                       <motion.article
                         key={`${filterKey}-${item.id}`}
@@ -816,13 +1044,32 @@ export function ClientMenuPage() {
                           delay: Math.min(globalIdx * 0.035, 0.28),
                           ease: EASE_OUT_EXPO,
                         }}
-                        onClick={() => setSelectedProduct(item)}
-                        className="group py-4 first:pt-1 flex items-start gap-3.5 cursor-pointer"
+                        aria-disabled={isOutOfStock || undefined}
+                        data-out-of-stock={isOutOfStock ? 'true' : 'false'}
+                        onClick={() => {
+                          if (!isOutOfStock) {
+                            setSelectedProduct(item)
+                          }
+                        }}
+                        className={cn(
+                          'group py-4 first:pt-1 flex items-start gap-3.5 transition-opacity',
+                          isOutOfStock
+                            ? 'opacity-60 grayscale-[35%] cursor-not-allowed'
+                            : 'cursor-pointer'
+                        )}
                       >
                         <div className="flex-1 min-w-0 space-y-1.5">
-                          {item.badges.length > 0 && (
+                          {(isOutOfStock || itemBadges.length > 0) && (
                             <div className="flex flex-wrap gap-1">
-                              {item.badges.map((badge) => (
+                              {isOutOfStock && (
+                                <Badge
+                                  variant="bill"
+                                  data-testid={`out-of-stock-badge-${item.id}`}
+                                >
+                                  Sin stock por hoy
+                                </Badge>
+                              )}
+                              {itemBadges.map((badge) => (
                                 <Badge
                                   key={badge}
                                   variant={
@@ -839,7 +1086,12 @@ export function ClientMenuPage() {
                             </div>
                           )}
 
-                          <h3 className="font-editorial text-[17px] font-semibold leading-snug text-foreground group-hover:text-primary transition-colors">
+                          <h3
+                            className={cn(
+                              'font-editorial text-[17px] font-semibold leading-snug text-foreground transition-colors',
+                              !isOutOfStock && 'group-hover:text-primary'
+                            )}
+                          >
                             {item.name}
                           </h3>
 
@@ -853,14 +1105,37 @@ export function ClientMenuPage() {
                             </span>
                             <motion.button
                               type="button"
-                              whileTap={{ scale: 0.96 }}
+                              disabled={isOutOfStock}
+                              whileTap={isOutOfStock ? undefined : { scale: 0.96 }}
                               transition={TACTILE_SPRING}
-                              onClick={(e) => handleQuickAdd(item, e)}
-                              aria-label={`Agregar ${item.name}`}
-                              className="inline-flex min-h-11 items-center gap-1 rounded-full bg-subtle px-4 py-2 text-xs font-semibold text-foreground hover:bg-primary hover:text-primary-foreground transition-colors cursor-pointer"
+                              onClick={(e) => {
+                                if (!isOutOfStock) {
+                                  handleQuickAdd(item, e)
+                                }
+                              }}
+                              aria-label={
+                                isOutOfStock
+                                  ? `${item.name} sin stock por hoy`
+                                  : `Agregar ${item.name}`
+                              }
+                              className={cn(
+                                'inline-flex min-h-11 items-center gap-1 rounded-full px-4 py-2 text-xs font-semibold transition-colors',
+                                isOutOfStock
+                                  ? 'bg-subtle/75 text-muted-foreground cursor-not-allowed'
+                                  : 'bg-subtle text-foreground hover:bg-primary hover:text-primary-foreground cursor-pointer'
+                              )}
                             >
-                              <Plus className="size-3.5" />
-                              Agregar
+                              {isOutOfStock ? (
+                                <>
+                                  <Ban className="size-3.5" />
+                                  Agotado
+                                </>
+                              ) : (
+                                <>
+                                  <Plus className="size-3.5" />
+                                  Agregar
+                                </>
+                              )}
                             </motion.button>
                           </div>
                         </div>
@@ -870,7 +1145,11 @@ export function ClientMenuPage() {
                             src={item.image}
                             alt={item.name}
                             loading="lazy"
-                            className="size-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.06] group-active:scale-[1.03]"
+                            className={cn(
+                              'size-full object-cover transition-transform duration-300 ease-out',
+                              !isOutOfStock &&
+                                'group-hover:scale-[1.06] group-active:scale-[1.03]'
+                            )}
                           />
                         </div>
                       </motion.article>
@@ -1023,7 +1302,7 @@ export function ClientMenuPage() {
 
       {/* Modales y Drawers */}
       <ProductModal
-        item={selectedProduct}
+        item={activeSelectedProduct}
         onClose={() => setSelectedProduct(null)}
         onAddToCart={handleAddToCart}
       />
@@ -1036,9 +1315,16 @@ export function ClientMenuPage() {
         defaultCustomerName={currentMember?.name ?? ''}
         isSubmitting={isSubmittingOrder}
         submitError={cartError}
+        requireGeofence={requireGeofence}
+        liveMenu={liveMenu}
+        outOfStockItemIds={outOfStockItemIds}
+        geofenceError={cartGeofenceError}
+        geofenceLoading={geofenceLoadingTarget === 'order'}
+        onClearGeofenceError={() => setCartGeofenceError(null)}
         onClose={() => {
-          if (!isSubmittingOrder) {
+          if (!isSubmittingOrder && geofenceLoadingTarget !== 'order') {
             setCartError(null)
+            setCartGeofenceError(null)
             setCartOpen(false)
           }
         }}
@@ -1056,10 +1342,20 @@ export function ClientMenuPage() {
         alreadyRequested={tableState?.status === 'requesting_bill'}
         activePaymentMethod={tableState?.paymentMethod}
         isSubmitting={requestingBill}
+        isRequestingBill={requestingBill}
         submitError={billError}
+        billError={billError}
+        requireGeofence={requireGeofence}
+        geofenceLoading={geofenceLoadingTarget === 'bill'}
+        isGeofenceError={billIsGeofenceError}
+        onClearError={() => {
+          setBillError(null)
+          setBillIsGeofenceError(false)
+        }}
         onClose={() => {
-          if (!requestingBill) {
+          if (!requestingBill && geofenceLoadingTarget !== 'bill') {
             setBillError(null)
+            setBillIsGeofenceError(false)
             setBillOpen(false)
           }
         }}
@@ -1068,9 +1364,16 @@ export function ClientMenuPage() {
 
       <VirtualWaiterModal
         open={waiterAiOpen}
-        tenant={tenant}
+        tenant={waiterAiTenant}
         onClose={() => setWaiterAiOpen(false)}
-        onSelectProduct={(item) => setSelectedProduct(item)}
+        onSelectProduct={(item) => {
+          const latest = liveMenu.find((m) => m.id === item.id) ?? item
+          if (latest.inStock === false) {
+            setToast(`${latest.name} está sin stock por hoy`)
+            return
+          }
+          setSelectedProduct(latest)
+        }}
       />
 
       <ClubBohemiaModal

@@ -8,7 +8,11 @@ export interface UseTenantRealtimeOptions {
   onIncomingAlert?: (alert: LiveAlert) => void
   onUnauthorized?: () => void
   pollIntervalMs?: number
+  adminToken?: string | null
+  waiterToken?: string | null
+  /** @deprecated usar adminToken */
   adminPin?: string | null
+  /** @deprecated usar waiterToken */
   waiterPin?: string | null
   enabled?: boolean
 }
@@ -35,10 +39,14 @@ export function useTenantRealtime(
   const unauthorizedCbRef = useRef(options?.onUnauthorized)
   unauthorizedCbRef.current = options?.onUnauthorized
   const pollIntervalMs = options?.pollIntervalMs ?? 8000
-  const hasAdminPinOption = options !== undefined && 'adminPin' in options
-  const adminPin = options?.adminPin
-  const hasWaiterPinOption = options !== undefined && 'waiterPin' in options
-  const waiterPin = options?.waiterPin
+  const hasAdminOption =
+    options !== undefined && ('adminToken' in options || 'adminPin' in options)
+  const adminToken =
+    options && 'adminToken' in options ? options.adminToken : options?.adminPin
+  const hasWaiterOption =
+    options !== undefined && ('waiterToken' in options || 'waiterPin' in options)
+  const waiterToken =
+    options && 'waiterToken' in options ? options.waiterToken : options?.waiterPin
   const enabled = options?.enabled !== false
 
   const inFlightRef = useRef(false)
@@ -81,10 +89,10 @@ export function useTenantRealtime(
       try {
         const res = await realtimeStore.syncFromCloud(
           tenant.id,
-          hasAdminPinOption || hasWaiterPinOption
+          hasAdminOption || hasWaiterOption
             ? {
-                ...(hasAdminPinOption ? { adminPin: adminPin ?? null } : {}),
-                ...(hasWaiterPinOption ? { waiterPin: waiterPin ?? null } : {}),
+                ...(hasAdminOption ? { adminToken: adminToken ?? null } : {}),
+                ...(hasWaiterOption ? { waiterToken: waiterToken ?? null } : {}),
               }
             : undefined
         )
@@ -130,10 +138,10 @@ export function useTenantRealtime(
   }, [
     tenant.id,
     pollIntervalMs,
-    hasAdminPinOption,
-    adminPin,
-    hasWaiterPinOption,
-    waiterPin,
+    hasAdminOption,
+    adminToken,
+    hasWaiterOption,
+    waiterToken,
     enabled,
   ])
 
