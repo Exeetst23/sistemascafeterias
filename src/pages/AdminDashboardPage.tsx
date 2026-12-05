@@ -129,6 +129,7 @@ export function AdminDashboardPage() {
   )
   const [soundEnabled, setSoundEnabled] = useState(true)
   const [liveBanner, setLiveBanner] = useState<LiveAlert | null>(null)
+  const [waiterToast, setWaiterToast] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<AdminTab>('salon')
   const [qrTableNumber, setQrTableNumber] = useState<number | null>(null)
   const [orderFilter, setOrderFilter] = useState<'active' | 'all'>('all')
@@ -149,7 +150,7 @@ export function AdminDashboardPage() {
 
   const handleIncomingAlert = useCallback(
     (alert: LiveAlert) => {
-      if (!adminPin) return
+      if (!adminPin || alert.acknowledged) return
       setLiveBanner(alert)
       if (soundEnabled && alert.type !== 'club') {
         playSoftChime(alert.type)
@@ -164,6 +165,39 @@ export function AdminDashboardPage() {
     adminPin,
     enabled: Boolean(adminPin),
   })
+
+  // Auto-ocultar el banner en vivo de Caja cuando un mozo (o cualquier dispositivo) atiende la alerta o mesa
+  useEffect(() => {
+    if (!liveBanner) return
+
+    const syncedAlert = state.alerts.find((a) => a.id === liveBanner.id)
+    const table = liveBanner.tableNumber ? state.tables[liveBanner.tableNumber] : undefined
+
+    const alertAcknowledged = syncedAlert?.acknowledged === true
+    const waiterCallResolved =
+      liveBanner.type === 'waiter' &&
+      table !== undefined &&
+      table.status !== 'calling_waiter'
+    const billCallResolved =
+      liveBanner.type === 'bill' &&
+      table !== undefined &&
+      table.status !== 'requesting_bill'
+
+    if (alertAcknowledged || waiterCallResolved || billCallResolved) {
+      setLiveBanner(null)
+      if (syncedAlert?.handledByWaiter && liveBanner.tableNumber) {
+        setWaiterToast(
+          `Mesa ${liveBanner.tableNumber} atendida por ${syncedAlert.handledByWaiter}`
+        )
+      }
+    }
+  }, [liveBanner, state.alerts, state.tables])
+
+  useEffect(() => {
+    if (!waiterToast) return
+    const timer = window.setTimeout(() => setWaiterToast(null), 3500)
+    return () => window.clearTimeout(timer)
+  }, [waiterToast])
 
   useEffect(() => {
     document.title = adminPin
@@ -327,9 +361,10 @@ export function AdminDashboardPage() {
       <main className="mx-auto max-w-[1400px] px-5 lg:px-8 py-6 space-y-6">
         {/* Banner instantáneo de alerta en tiempo real */}
         <AnimatePresence mode="wait" initial={false}>
-          {liveBanner && (
+          {liveBanner ? (
             <motion.div
               key={liveBanner.id}
+              data-testid="admin-live-banner"
               role="alert"
               layout
               initial={{ opacity: 0, y: -14, scale: 0.985 }}
@@ -413,7 +448,22 @@ export function AdminDashboardPage() {
                 </motion.div>
               </div>
             </motion.div>
-          )}
+          ) : waiterToast ? (
+            <motion.div
+              key={waiterToast}
+              data-testid="admin-waiter-resolved-toast"
+              role="status"
+              layout
+              initial={{ opacity: 0, y: -10, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.985, transition: { duration: 0.14 } }}
+              transition={{ type: 'spring', stiffness: 440, damping: 32 }}
+              className="rounded-2xl border border-status-free/40 bg-free-soft px-5 py-3 flex items-center gap-2.5 text-sm font-semibold text-foreground shadow-xs"
+            >
+              <CheckCircle2 className="size-4 text-status-free shrink-0" />
+              <span>{waiterToast}</span>
+            </motion.div>
+          ) : null}
         </AnimatePresence>
 
         {/* KPIs del turno */}
@@ -825,6 +875,24 @@ export function AdminDashboardPage() {
                                 </motion.div>
                               )}
                             </AnimatePresence>
+
+                            {(() => {
+                              if (table.status !== 'requesting_bill') return null
+                              const billAlert = state.alerts.find(
+                                (a) =>
+                                  a.type === 'bill' &&
+                                  a.tableNumber === table.tableNumber &&
+                                  a.acknowledged &&
+                                  Boolean(a.handledByWaiter)
+                              )
+                              if (!billAlert?.handledByWaiter) return null
+                              return (
+                                <p className="text-[11px] font-semibold text-status-free flex items-center gap-1">
+                                  <CheckCircle2 className="size-3.5 shrink-0" />
+                                  Atendido por {billAlert.handledByWaiter}
+                                </p>
+                              )
+                            })()}
                           </div>
 
                           <div className="space-y-2 pt-2 border-t border-border/70">

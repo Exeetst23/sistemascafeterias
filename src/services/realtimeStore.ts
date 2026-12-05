@@ -785,7 +785,13 @@ class CloudRealtimeStore implements RealtimeRepository {
         if (data.alert) {
           this.getSeenSet(tenantId).add(data.alert.id)
         }
-        this.emitLocal(tenantId, data.state, data.alert)
+        const current = this.getState(tenantId)
+        const mergedState: TenantRuntimeState =
+          data.state.clubMembers.length === 0 && current.clubMembers.length > 0
+            ? { ...data.state, clubMembers: current.clubMembers }
+            : data.state
+        this.persistCache(tenantId, mergedState)
+        this.emitLocal(tenantId, mergedState, data.alert)
       }
       this.channels.set(tenantId, ch)
     }
@@ -834,7 +840,11 @@ class CloudRealtimeStore implements RealtimeRepository {
   private applyCloudState(
     tenantId: string,
     remoteState: TenantRuntimeState,
-    options?: { suppressAlerts?: boolean }
+    options?: {
+      suppressAlerts?: boolean
+      broadcast?: boolean
+      broadcastAlert?: LiveAlert
+    }
   ): TenantRuntimeState {
     this.syncMode = 'cloud'
     const seen = this.getSeenSet(tenantId)
@@ -859,6 +869,15 @@ class CloudRealtimeStore implements RealtimeRepository {
     }
 
     this.persistCache(tenantId, remoteState)
+    if (options?.broadcast) {
+      const payload: BroadcastPayload = {
+        tenantId,
+        state: remoteState,
+        alert: options.broadcastAlert,
+        senderId: TAB_SENDER_ID,
+      }
+      this.getChannel(tenantId)?.postMessage(payload)
+    }
     this.emitLocal(tenantId, remoteState, newlyArrivedAlert)
     return remoteState
   }
@@ -916,7 +935,11 @@ class CloudRealtimeStore implements RealtimeRepository {
         this.getSeenSet(tenantId).clear()
       }
       if (isValidState(payload.state)) {
-        this.applyCloudState(tenantId, payload.state, { suppressAlerts: true })
+        this.applyCloudState(tenantId, payload.state, {
+          suppressAlerts: true,
+          broadcast: true,
+          broadcastAlert: payload.alert,
+        })
       }
       return { ok: true, status: res.status, alert: payload.alert }
     } catch {
@@ -1130,7 +1153,13 @@ class CloudRealtimeStore implements RealtimeRepository {
         })
       }
       if (isValidState(payload.state)) {
-        this.applyCloudState(resolved, payload.state, { suppressAlerts: true })
+        const latestAlert = payload.state.alerts[0]
+        this.applyCloudState(resolved, payload.state, {
+          suppressAlerts: true,
+          broadcast: true,
+          broadcastAlert:
+            latestAlert && !latestAlert.acknowledged ? latestAlert : undefined,
+        })
       }
       return {
         ok: true,
@@ -1713,7 +1742,10 @@ class CloudRealtimeStore implements RealtimeRepository {
       }
 
       if (isValidState(payload.state)) {
-        this.applyCloudState(resolved, payload.state, { suppressAlerts: true })
+        this.applyCloudState(resolved, payload.state, {
+          suppressAlerts: true,
+          broadcast: true,
+        })
       }
       return { ok: true }
     } catch {
@@ -1769,7 +1801,10 @@ class CloudRealtimeStore implements RealtimeRepository {
       }
 
       if (isValidState(payload.state)) {
-        this.applyCloudState(resolved, payload.state, { suppressAlerts: true })
+        this.applyCloudState(resolved, payload.state, {
+          suppressAlerts: true,
+          broadcast: true,
+        })
       }
       return { ok: true }
     } catch {
