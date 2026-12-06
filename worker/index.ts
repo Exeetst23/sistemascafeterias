@@ -1,6 +1,13 @@
 import { getTenantExact } from '../src/config/tenants'
+import {
+  collectAnonymousTenantMetrics,
+  generateRealAiDiagnosis,
+  validateAndNormalizeDiagnosisJson,
+} from './aiDiagnose'
 import { resolveTenantDefaultAdminPassword } from './tenantSecrets'
 import type {
+  AIBusinessDiagnosis,
+  AIDiagnosisMetrics,
   CartItem,
   ClubCampaignRecipientResult,
   ClubMember,
@@ -208,6 +215,19 @@ const MAX_REWARD_POINTS_COST = 100_000
 const CAMPAIGN_INACTIVE_DAYS = 30
 const CAMPAIGN_MAX_RECIPIENTS = 40
 
+const AI_DIAGNOSE_WINDOW_MS = 60 * 60_000
+const AI_DIAGNOSE_MAX_PER_HOUR = 10
+const AI_DIAGNOSE_CACHE_TTL_MS = 6 * 60 * 60_000
+
+interface AiDiagnosisCacheRow {
+  tenant_id: string
+  diagnosis_json: string
+  metrics_json: string
+  provider: 'gemini' | 'groq'
+  model: string
+  generated_at: string
+}
+
 const PAYMENT_LABELS: Record<PaymentMethod, string> = {
   efectivo: 'Efectivo',
   transferencia: 'Transferencia / QR',
@@ -314,6 +334,9 @@ type WorkerEnv = Env & {
   AUTH_HMAC_SECRET?: string
   TENANT_ADMIN_PASSWORDS_JSON?: string
   ALLOW_OTP_DEMO_FALLBACK?: string
+  GEMINI_API_KEY?: string
+  GEMINI_MODEL?: string
+  GROQ_API_KEY?: string
 }
 
 interface AdminTokenPayload {
@@ -4874,6 +4897,233 @@ export default {
           ok: true,
           member: updatedRow ? mapClubMemberRow(updatedRow) : undefined,
           state,
+        })
+      }
+
+      // DELETE /api/:tenantId/club/members/:memberId (Solo Admin Bearer)
+      if (
+        resource === 'club' &&
+        segments.length === 5 &&
+        segments[3] === 'members' &&
+        request.method === 'DELETE'
+      ) {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        await ensureTenantInitialized(env.DB, tenant, env)
+        const memberId = decodeURIComponent(segments[4])
+
+        const existing = await env.DB.prepare(
+          'SELECT id, email FROM club_members WHERE id = ? AND tenant_id = ? LIMIT 1'
+        )
+          .bind(memberId, tenantId)
+          .first<{ id: string; email: string | null }>()
+
+        if (!existing) {
+          return errorResponse('Socio no encontrado en este comercio.', 404)
+        }
+
+        const deleteStatements: D1PreparedStatement[] = [
+          env.DB.prepare('DELETE FROM club_members WHERE id = ? AND tenant_id = ?').bind(
+            memberId,
+            tenantId
+          ),
+        ]
+
+        if (existing.email && existing.email.trim().length > 0) {
+          deleteStatements.push(
+            env.DB.prepare(
+              'DELETE FROM otp_codes WHERE tenant_id = ? AND lower(email) = ?'
+            ).bind(tenantId, existing.email.trim().toLowerCase())
+          )
+        }
+
+        await env.DB.batch(deleteStatements)
+
+        const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
+        return jsonResponse({
+          ok: true,
+          deletedMemberId: memberId,
+          state,
+        })
+      }
+
+      // GET / POST /api/:tenantId/ai/diagnose (Solo Admin Bearer — caché D1 + Gemini Flash + fallback Groq)
+      if (
+        resource === 'ai' &&
+        segments.length === 4 &&
+        segments[3] === 'diagnose' &&
+        (request.method === 'GET' || request.method === 'POST')
+      ) {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const nowMs = Date.now()
+        const aiRateKey = `ai_diagnose:${tenantId}`
+
+        const [cachedRow, rateCheck, metricsBundle] = await Promise.all([
+          env.DB.prepare(
+            `SELECT tenant_id, diagnosis_json, metrics_json, provider, model, generated_at
+             FROM ai_diagnoses
+             WHERE tenant_id = ?
+             LIMIT 1`
+          )
+            .bind(tenantId)
+            .first<AiDiagnosisCacheRow>()
+            .catch(() => null),
+          checkSlidingWindowLimit(
+            env.DB,
+            tenantId,
+            aiRateKey,
+            AI_DIAGNOSE_MAX_PER_HOUR,
+            AI_DIAGNOSE_WINDOW_MS,
+            nowMs
+          ),
+          collectAnonymousTenantMetrics(env.DB, tenant, publicSettings, nowMs),
+        ])
+
+        const withinHourWindow =
+          rateCheck.currentRow !== null &&
+          nowMs - Number(rateCheck.currentRow.window_start_ms) < AI_DIAGNOSE_WINDOW_MS
+        const hitsThisHour = withinHourWindow ? Number(rateCheck.currentRow?.hits ?? 0) : 0
+        const remainingPerHour = Math.max(0, AI_DIAGNOSE_MAX_PER_HOUR - hitsThisHour)
+
+        const parseCachedDiagnosis = (
+          row: AiDiagnosisCacheRow | null
+        ): AIBusinessDiagnosis | null => {
+          if (!row) return null
+          const normalized = validateAndNormalizeDiagnosisJson(row.diagnosis_json)
+          if (!normalized) return null
+          let cachedMetrics: AIDiagnosisMetrics = metricsBundle.metrics
+          try {
+            const parsedM = JSON.parse(row.metrics_json) as AIDiagnosisMetrics
+            if (parsedM && typeof parsedM === 'object' && parsedM.salon) {
+              cachedMetrics = parsedM
+            }
+          } catch {
+            // Usar métricas agregadas actuales si el JSON cacheado está incompleto
+          }
+          return {
+            generatedAt: row.generated_at,
+            provider: row.provider === 'groq' ? 'groq' : 'gemini',
+            model: row.model,
+            cached: true,
+            ...normalized,
+            metrics: cachedMetrics,
+          }
+        }
+
+        const cachedDiagnosis = parseCachedDiagnosis(cachedRow)
+
+        if (request.method === 'GET') {
+          return jsonResponse({
+            ok: true,
+            cached: cachedDiagnosis !== null,
+            diagnosis: cachedDiagnosis,
+            metrics: metricsBundle.metrics,
+            remainingPerHour,
+          })
+        }
+
+        const body = await readJsonBody<{ forceRefresh?: boolean }>(request)
+        const forceRefresh = body?.forceRefresh === true
+
+        if (!forceRefresh && cachedDiagnosis) {
+          const cachedMs = Date.parse(cachedDiagnosis.generatedAt)
+          if (Number.isFinite(cachedMs) && nowMs - cachedMs < AI_DIAGNOSE_CACHE_TTL_MS) {
+            return jsonResponse({
+              ok: true,
+              cached: true,
+              diagnosis: cachedDiagnosis,
+              metrics: metricsBundle.metrics,
+              remainingPerHour,
+            })
+          }
+        }
+
+        if (!rateCheck.allowed) {
+          const mins = Math.max(1, Math.ceil(rateCheck.retryAfterSeconds / 60))
+          return jsonResponse(
+            {
+              ok: false,
+              retryAfterSeconds: rateCheck.retryAfterSeconds,
+              remainingPerHour: 0,
+              diagnosis: cachedDiagnosis,
+              metrics: metricsBundle.metrics,
+              error: `Alcanzaste el límite de ${AI_DIAGNOSE_MAX_PER_HOUR} análisis IA por hora para este local. Probá nuevamente en ${mins} ${mins === 1 ? 'minuto' : 'minutos'}.`,
+            },
+            429,
+            { 'Retry-After': String(rateCheck.retryAfterSeconds) }
+          )
+        }
+
+        const aiRes = await generateRealAiDiagnosis(
+          env,
+          tenant,
+          publicSettings,
+          metricsBundle.metrics,
+          metricsBundle.categoryPriceStats
+        )
+
+        if (!aiRes.ok) {
+          return jsonResponse(
+            {
+              ok: false,
+              diagnosis: cachedDiagnosis,
+              metrics: metricsBundle.metrics,
+              remainingPerHour,
+              error: aiRes.error,
+            },
+            503
+          )
+        }
+
+        const diagnosis = aiRes.diagnosis
+        const diagnosisPayloadJson = JSON.stringify({
+          resumenEjecutivo: diagnosis.resumenEjecutivo,
+          fortalezas: diagnosis.fortalezas,
+          alertasYCuellosDeBotella: diagnosis.alertasYCuellosDeBotella,
+          accionesRecomendadas: diagnosis.accionesRecomendadas,
+        })
+
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO ai_diagnoses
+              (tenant_id, diagnosis_json, metrics_json, provider, model, generated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(tenant_id) DO UPDATE SET
+              diagnosis_json = excluded.diagnosis_json,
+              metrics_json = excluded.metrics_json,
+              provider = excluded.provider,
+              model = excluded.model,
+              generated_at = excluded.generated_at`
+          ).bind(
+            tenantId,
+            diagnosisPayloadJson,
+            JSON.stringify(metricsBundle.metrics),
+            diagnosis.provider,
+            diagnosis.model,
+            diagnosis.generatedAt
+          ),
+          buildSlidingWindowUpsert(
+            env.DB,
+            tenantId,
+            aiRateKey,
+            'ai_diagnose',
+            rateCheck.currentRow,
+            AI_DIAGNOSE_WINDOW_MS,
+            nowMs
+          ),
+        ])
+
+        return jsonResponse({
+          ok: true,
+          cached: false,
+          diagnosis,
+          metrics: metricsBundle.metrics,
+          remainingPerHour: Math.max(0, remainingPerHour - 1),
         })
       }
 

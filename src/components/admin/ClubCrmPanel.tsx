@@ -120,8 +120,10 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
     text: string
   } | null>(null)
 
-  // Estado de acreditación manual en caja
+  // Estado de acreditación manual en caja y eliminación de socio
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null)
+  const [memberToDelete, setMemberToDelete] = useState<ClubMember | null>(null)
+  const [deletingMember, setDeletingMember] = useState(false)
   const [recentCredit, setRecentCredit] = useState<{
     memberId: string
     delta: number
@@ -508,6 +510,38 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
     }
   }
 
+  const handleConfirmDeleteMember = async () => {
+    if (!memberToDelete || deletingMember) return
+    const target = memberToDelete
+    setDeletingMember(true)
+    try {
+      const res = await realtimeStore.deleteClubMember(tenant.id, target.id)
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current)
+      }
+      if (res.ok) {
+        setMemberToDelete(null)
+        setPointsFeedback({
+          id: Date.now(),
+          ok: true,
+          text: `${target.name} fue eliminado de ${tenant.club.name}.`,
+        })
+      } else {
+        setPointsFeedback({
+          id: Date.now(),
+          ok: false,
+          text: res.error || `No se pudo eliminar a ${target.name}.`,
+        })
+      }
+      feedbackTimerRef.current = window.setTimeout(() => {
+        setPointsFeedback(null)
+        feedbackTimerRef.current = null
+      }, 3600)
+    } finally {
+      setDeletingMember(false)
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Cabecera de Club y disparador de campaña por Email */}
@@ -878,7 +912,7 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
                 <th className="py-3 px-4">Favorito</th>
                 <th className="py-3 px-4">Puntos</th>
                 <th className="py-3 px-4">Última visita</th>
-                <th className="py-3 px-5 text-right">Sumar en caja</th>
+                <th className="py-3 px-5 text-right">Acciones</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border text-sm">
@@ -1041,6 +1075,20 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
                               {delta} pts
                             </motion.button>
                           ))}
+
+                          <motion.button
+                            type="button"
+                            data-testid={`delete-member-${member.id}`}
+                            disabled={isBusy || deletingMember}
+                            whileTap={isBusy ? undefined : { scale: 0.94 }}
+                            transition={TAP_SPRING}
+                            onClick={() => setMemberToDelete(member)}
+                            title={`Eliminar a ${member.name} de ${tenant.club.name}`}
+                            aria-label={`Eliminar socio ${member.name}`}
+                            className="inline-flex items-center justify-center min-h-11 min-w-11 px-2.5 rounded-lg border border-border bg-background text-muted-foreground hover:bg-bill-soft hover:border-status-bill/45 hover:text-status-bill transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 disabled:pointer-events-none"
+                          >
+                            <Trash2 className="size-4" />
+                          </motion.button>
                         </div>
                       </td>
                     </tr>
@@ -1416,6 +1464,96 @@ export function ClubCrmPanel({ tenant, members }: ClubCrmPanelProps) {
                       <>
                         <Send className="size-4" />
                         Enviar campaña por Email ({selectedEligibleIds.length})
+                      </>
+                    )}
+                  </Button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal de confirmación para eliminar socio del Club */}
+      <AnimatePresence>
+        {memberToDelete && (
+          <motion.div
+            key="club-delete-member-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/45 backdrop-blur-md p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="club-delete-member-title"
+            data-testid="club-delete-member-modal"
+            onClick={() => {
+              if (!deletingMember) setMemberToDelete(null)
+            }}
+          >
+            <motion.div
+              key="club-delete-member-dialog"
+              initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8, transition: { duration: 0.14 } }}
+              transition={DIALOG_SPRING}
+              className="w-full max-w-md rounded-2xl border border-border bg-card shadow-xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="p-5 space-y-4">
+                <div className="flex items-start gap-3">
+                  <span className="size-10 rounded-xl bg-bill-soft text-status-bill flex items-center justify-center shrink-0">
+                    <Trash2 className="size-5" />
+                  </span>
+                  <div className="min-w-0 space-y-1">
+                    <h3
+                      id="club-delete-member-title"
+                      className="font-editorial text-xl font-semibold text-foreground leading-tight"
+                    >
+                      ¿Eliminar socio del Club?
+                    </h3>
+                    <p className="text-sm text-muted-foreground leading-relaxed">
+                      Vas a eliminar permanentemente a{' '}
+                      <strong className="text-foreground">{memberToDelete.name}</strong> de{' '}
+                      {tenant.club.name}. Se borrarán sus{' '}
+                      <strong className="text-foreground tabular-nums">
+                        {memberToDelete.points} pts
+                      </strong>{' '}
+                      ({memberToDelete.visits}{' '}
+                      {memberToDelete.visits === 1 ? 'visita' : 'visitas'}) y se cerrará cualquier
+                      sesión VIP activa. Esta acción no se puede deshacer.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-border">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid="club-delete-member-cancel"
+                    disabled={deletingMember}
+                    onClick={() => setMemberToDelete(null)}
+                    className="min-h-11"
+                  >
+                    Cancelar
+                  </Button>
+                  <Button
+                    type="button"
+                    data-testid="club-delete-member-confirm"
+                    disabled={deletingMember}
+                    onClick={() => void handleConfirmDeleteMember()}
+                    className="min-h-11 bg-status-bill text-white hover:bg-status-bill/90"
+                  >
+                    {deletingMember ? (
+                      <>
+                        <Loader2 className="size-4 animate-spin" />
+                        Eliminando…
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="size-4" />
+                        Sí, eliminar socio
                       </>
                     )}
                   </Button>

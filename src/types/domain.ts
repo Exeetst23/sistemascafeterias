@@ -370,19 +370,75 @@ export interface AIWaiterMessage {
   source?: 'api' | 'local'
 }
 
-export interface AIBusinessAction {
-  title: string
-  impact: string
-  detail: string
-  metricBasis: string
+export type AIActionImpact = 'Alto' | 'Medio'
+
+export interface AIBusinessRecommendedAction {
+  titulo: string
+  detalle: string
+  impacto: AIActionImpact
+}
+
+export interface AIDiagnosisHourlyPoint {
+  hour: string
+  orders: number
+  revenue: number
+}
+
+export interface AIDiagnosisMetrics {
+  generatedAt: string
+  shiftRevenue: number
+  shiftOrdersCount: number
+  shiftAverageTicket: number
+  last7dRevenue: number
+  last7dOrdersCount: number
+  last7dAverageTicket: number
+  paymentBreakdown: {
+    efectivo: number
+    transferenciaTarjeta: number
+    canjesClubCero: number
+  }
+  topProducts: { name: string; units: number; revenue: number }[]
+  zeroRotationProducts: string[]
+  outOfStockProducts: string[]
+  peakHourBand: string
+  hourlyDistribution: AIDiagnosisHourlyPoint[]
+  waiterDeliveries: { waiter: string; delivered: number }[]
+  clubAnonymous: {
+    totalMembers: number
+    verifiedMembers: number
+    inactive30d: number
+    redemptions7d: number
+    arsPerPoint: number
+    welcomeBonusPoints: number
+    rewardsCount: number
+  }
+  salon: {
+    tableCount: number
+    activeTablesNow: number
+    pendingOrdersNow: number
+    catalogCount: number
+    avgMenuPrice: number
+  }
 }
 
 export interface AIBusinessDiagnosis {
   generatedAt: string
-  source: 'api' | 'local'
-  summary: string
-  peakHours: string
-  averageTicket: number
-  starProduct: string
-  actions: AIBusinessAction[]
+  provider: 'gemini' | 'groq'
+  model: string
+  cached: boolean
+  resumenEjecutivo: string
+  fortalezas: string[]
+  alertasYCuellosDeBotella: string[]
+  accionesRecomendadas: AIBusinessRecommendedAction[]
+  metrics: AIDiagnosisMetrics
+}
+
+export interface AIDiagnoseResponse {
+  ok: boolean
+  cached?: boolean
+  diagnosis?: AIBusinessDiagnosis | null
+  metrics?: AIDiagnosisMetrics
+  remainingPerHour?: number
+  retryAfterSeconds?: number
+  error?: string
 }

@@ -1,5 +1,6 @@
 import { resolveTenant } from '@/config/tenants'
 import type {
+  AIDiagnoseResponse,
   AdminLoginResult,
   CartItem,
   ClubCampaignEmailPayload,
@@ -195,10 +196,19 @@ export interface RealtimeRepository {
     pointsDelta: number,
     reason?: string
   ): Promise<boolean>
+  deleteClubMember(
+    tenantId: string,
+    memberId: string
+  ): Promise<{ ok: boolean; error?: string }>
   sendClubCampaignEmail(
     tenantId: string,
     payload: ClubCampaignEmailPayload
   ): Promise<ClubCampaignEmailResult>
+  getCachedAiDiagnosis(tenantId: string): Promise<AIDiagnoseResponse>
+  runAiDiagnosis(
+    tenantId: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<AIDiagnoseResponse>
   acknowledgeAlerts(tenantId: string): Promise<boolean>
   resetDemo(tenantId: string): Promise<TenantRuntimeState>
 
@@ -2431,6 +2441,138 @@ class CloudRealtimeStore implements RealtimeRepository {
     } finally {
       const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
       this.pendingMutations.set(resolved, remaining)
+    }
+  }
+
+  async deleteClubMember(
+    tenantId: string,
+    memberId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const resolved = resolveTenant(tenantId).id
+    const adminToken = this.getStoredAdminToken(resolved)
+    if (!adminToken || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Tu sesión de gestión expiró. Volvé a iniciar sesión.' }
+    }
+
+    const currentPending = this.pendingMutations.get(resolved) ?? 0
+    this.pendingMutations.set(resolved, currentPending + 1)
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/club/members/${encodeURIComponent(memberId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+          },
+        }
+      )
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+        return { ok: false, error: 'Tu sesión de gestión expiró. Volvé a iniciar sesión.' }
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'El servidor no respondió correctamente.' }
+      }
+
+      const payload = (await res.json()) as {
+        ok?: boolean
+        state?: TenantRuntimeState
+        error?: string
+      }
+
+      if (!res.ok || !payload.ok) {
+        return { ok: false, error: payload.error || 'No se pudo eliminar el socio.' }
+      }
+
+      if (isValidState(payload.state)) {
+        this.applyCloudState(resolved, payload.state, {
+          suppressAlerts: true,
+          broadcast: true,
+        })
+      }
+      return { ok: true }
+    } catch {
+      return { ok: false, error: 'Sin conexión con el servidor.' }
+    } finally {
+      const remaining = Math.max(0, (this.pendingMutations.get(resolved) ?? 1) - 1)
+      this.pendingMutations.set(resolved, remaining)
+    }
+  }
+
+  async getCachedAiDiagnosis(tenantId: string): Promise<AIDiagnoseResponse> {
+    const resolved = resolveTenant(tenantId).id
+    const adminToken = this.getStoredAdminToken(resolved)
+    if (!adminToken || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Iniciá sesión en Gestión para ver el Diagnóstico IA.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${apiBase(resolved)}/ai/diagnose`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+        },
+      })
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+        return { ok: false, error: 'Tu sesión de gestión expiró.' }
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'El servidor no respondió correctamente.' }
+      }
+
+      const payload = (await res.json()) as AIDiagnoseResponse
+      return payload
+    } catch {
+      return { ok: false, error: 'No pudimos conectar con el servidor de análisis.' }
+    }
+  }
+
+  async runAiDiagnosis(
+    tenantId: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<AIDiagnoseResponse> {
+    const resolved = resolveTenant(tenantId).id
+    const adminToken = this.getStoredAdminToken(resolved)
+    if (!adminToken || typeof fetch === 'undefined') {
+      return { ok: false, error: 'Iniciá sesión en Gestión para ejecutar el Diagnóstico IA.' }
+    }
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/ai/diagnose`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ forceRefresh: options?.forceRefresh === true }),
+        },
+        30_000
+      )
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+        return { ok: false, error: 'Tu sesión de gestión expiró.' }
+      }
+
+      if (!isJsonResponse(res)) {
+        return { ok: false, error: 'El motor de análisis no respondió correctamente.' }
+      }
+
+      const payload = (await res.json()) as AIDiagnoseResponse
+      return payload
+    } catch {
+      return {
+        ok: false,
+        error: 'El análisis tardó demasiado o se cortó la conexión. Intentá de nuevo.',
+      }
     }
   }
 }

@@ -1,10 +1,8 @@
 import { formatARS } from '@/lib/utils'
 import type {
-  AIBusinessDiagnosis,
   AIWaiterMessage,
   MenuItem,
   TenantConfig,
-  TenantRuntimeState,
 } from '@/types/domain'
 
 const AI_API_KEY = import.meta.env.VITE_AI_API_KEY as string | undefined
@@ -233,78 +231,5 @@ ${menuCatalogText}`
     recommendedItemIds: local.items.map((i) => i.id),
     comboNote: local.comboNote,
     source: 'local',
-  }
-}
-
-export async function generateBusinessDiagnosis(
-  tenant: TenantConfig,
-  state: TenantRuntimeState
-): Promise<AIBusinessDiagnosis> {
-  // Métricas en vivo + base operativa semanal del local
-  const liveOrderCount = state.orders.length
-  const liveRevenue = state.orders.reduce((sum, o) => sum + o.total, 0)
-  const averageTicket = liveOrderCount > 0 ? Math.round(liveRevenue / liveOrderCount) : 11400
-
-  const itemCounts = new Map<string, number>()
-  state.orders.forEach((order) => {
-    order.items.forEach((item) => {
-      itemCounts.set(item.name, (itemCounts.get(item.name) ?? 0) + item.quantity)
-    })
-  })
-
-  let starProduct = tenant.menu[0]?.name ?? 'Flat White'
-  let topQty = 0
-  itemCounts.forEach((qty, name) => {
-    if (qty > topQty) {
-      topQty = qty
-      starProduct = name
-    }
-  })
-
-  const dormantMembers = state.clubMembers.filter((m) => m.daysSinceLastVisit >= 30).length
-  const sinTaccItems = tenant.menu.filter((m) => m.badges.includes('Sin TACC')).length
-
-  const prompt = `Analizá brevemente estos datos de ${tenant.name} (${tenant.city}):
-- Pedidos en el turno actual: ${liveOrderCount} (facturación parcial ${formatARS(liveRevenue)}, ticket promedio ${formatARS(averageTicket)}).
-- Producto más pedido hoy: ${starProduct}.
-- Franja pico habitual: 16:30 a 19:30 (meriendas) y 9:00 a 11:00 (desayunos).
-- Socios en ${tenant.club.name}: ${state.clubMembers.length} (${dormantMembers} sin volver hace +30 días).
-- Oferta Sin TACC disponible: ${sinTaccItems} productos.
-Devolvé un diagnóstico corto en español rioplatense con 3 acciones concretas para subir rentabilidad.`
-
-  const apiSummary = await callExternalAI(
-    'Sos un consultor gastronómico experto en cafeterías de especialidad en Argentina. Hablá claro, concreto y con números.',
-    prompt
-  )
-
-  return {
-    generatedAt: new Date().toISOString(),
-    source: apiSummary ? 'api' : 'local',
-    summary:
-      apiSummary ??
-      `Hoy el salón opera con un ticket promedio de ${formatARS(averageTicket)} y ${starProduct} liderando las comandas. La mayor oportunidad inmediata está en empujar combos de pastelería entre las 15:00 y las 17:00 y reactivar a los ${dormantMembers} clientes dormidos del club.`,
-    peakHours: '09:15 a 11:00 · 17:00 a 19:45',
-    averageTicket,
-    starProduct,
-    actions: [
-      {
-        title: `Combo sugerido con ${starProduct} en horario valle (14:30 a 16:30)`,
-        impact: '+18% en ticket promedio',
-        detail: `Ofrecé ${starProduct} + ${tenant.menu.find((m) => m.category === 'dulce')?.name ?? 'pastelería artesanal'} con 10% menos en la carta digital. Ese combo suma margen alto sin recargar la cocina.`,
-        metricBasis: `Ticket actual ${formatARS(averageTicket)} vs. objetivo ${formatARS(Math.round(averageTicket * 1.18))}`,
-      },
-      {
-        title: `Disparar recuperación por WhatsApp a ${dormantMembers} socios inactivos`,
-        impact: `${Math.max(2, Math.round(dormantMembers * 0.45))} visitas recuperadas esta semana`,
-        detail: `Ya tenés ${dormantMembers} clientes de ${tenant.club.name} con más de 30 días sin venir. Enviarles una cookie o jugo de cortesía con su próximo café cuesta menos del 12% del ticket recuperado.`,
-        metricBasis: `${dormantMembers} de ${state.clubMembers.length} socios en ventana +30 días`,
-      },
-      {
-        title: 'Destacar el filtro "Sin TACC" en la mesa y el Mozo Virtual',
-        impact: '+12% en pedidos de grupos y meriendas',
-        detail: `Contás con ${sinTaccItems} platos aptos Sin TACC (incluyendo Tostón de Palta, Bowl de Yogur y Chipacitos). Hacerlos visibles al abrir la carta atrae mesas de 3 a 4 personas donde uno es celíaco.`,
-        metricBasis: `${sinTaccItems} ítems Sin TACC con margen bruto superior al 62%`,
-      },
-    ],
   }
 }
