@@ -8,6 +8,7 @@ import {
   KeyRound,
   Loader2,
   MessageCircle,
+  Pencil,
   Power,
   RefreshCw,
   ShieldCheck,
@@ -57,6 +58,13 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [copiedLink, setCopiedLink] = useState(false)
 
+  const [editingWaiterId, setEditingWaiterId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [editPin, setEditPin] = useState('')
+  const [savingEdit, setSavingEdit] = useState(false)
+  const [editError, setEditError] = useState<string | null>(null)
+  const [listFeedback, setListFeedback] = useState<{ ok: boolean; text: string } | null>(null)
+
   const waiterUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}/${tenant.id}/mozo`
@@ -79,6 +87,12 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
   }, [tenant.id])
 
   useEffect(() => {
+    setEditingWaiterId(null)
+    setEditName('')
+    setEditPin('')
+    setEditError(null)
+    setConfirmDeleteId(null)
+    setListFeedback(null)
     void fetchWaiters()
   }, [fetchWaiters])
 
@@ -130,18 +144,58 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
     }
   }
 
-  const handleToggleActive = async (waiter: WaiterProfile) => {
+  const handleStartEdit = (waiter: WaiterProfile) => {
+    if (savingEdit) return
+    if (editingWaiterId === waiter.id) {
+      setEditingWaiterId(null)
+      setEditName('')
+      setEditPin('')
+      setEditError(null)
+      return
+    }
+    setConfirmDeleteId(null)
+    setListFeedback(null)
+    setEditingWaiterId(waiter.id)
+    setEditName(waiter.name)
+    setEditPin('')
+    setEditError(null)
+  }
+
+  const handleCancelEdit = () => {
+    if (savingEdit) return
+    setEditingWaiterId(null)
+    setEditName('')
+    setEditPin('')
+    setEditError(null)
+  }
+
+  const handleSaveEdit = async (e: React.FormEvent, waiter: WaiterProfile) => {
+    e.preventDefault()
+    if (savingEdit) return
+    setEditError(null)
+    setListFeedback(null)
+
+    const cleanName = editName.trim()
+    const cleanPin = editPin.replace(/\D/g, '').slice(0, 4)
+
+    if (cleanName.length < 2) {
+      setEditError('Ingresá el nombre del mozo (mínimo 2 caracteres).')
+      return
+    }
+    if (editPin.trim().length > 0 && !/^\d{4}$/.test(cleanPin)) {
+      setEditError('El nuevo PIN debe tener exactamente 4 dígitos numéricos.')
+      return
+    }
+
+    setSavingEdit(true)
     setBusyWaiterId(waiter.id)
-    setFormError(null)
-    setFormSuccess(null)
     try {
-      const res = await realtimeStore.toggleWaiterActive(
-        tenant.id,
-        waiter.id,
-        !waiter.active
-      )
+      const res = await realtimeStore.updateWaiter(tenant.id, waiter.id, {
+        name: cleanName,
+        ...(cleanPin ? { pin: cleanPin } : {}),
+      })
       if (!res.ok) {
-        setFormError(res.error || 'No se pudo cambiar el estado del mozo.')
+        setEditError(res.error || 'No se pudieron guardar los cambios del mozo.')
         return
       }
       if (res.waiters) {
@@ -149,11 +203,53 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
       } else {
         await fetchWaiters()
       }
-      setFormSuccess(
+      setEditingWaiterId(null)
+      setEditName('')
+      setEditPin('')
+      setEditError(null)
+      setListFeedback({
+        ok: true,
+        text: cleanPin
+          ? `Datos y PIN actualizados para ${cleanName}.`
+          : `Nombre actualizado a ${cleanName}.`,
+      })
+    } catch {
+      setEditError('Sin conexión con el servidor al actualizar el mozo.')
+    } finally {
+      setSavingEdit(false)
+      setBusyWaiterId(null)
+    }
+  }
+
+  const handleToggleActive = async (waiter: WaiterProfile) => {
+    setBusyWaiterId(waiter.id)
+    setFormError(null)
+    setFormSuccess(null)
+    setListFeedback(null)
+    try {
+      const res = await realtimeStore.toggleWaiterActive(
+        tenant.id,
+        waiter.id,
         !waiter.active
-          ? `Acceso reactivado para ${waiter.name}.`
-          : `Acceso desactivado al instante para ${waiter.name}.`
       )
+      if (!res.ok) {
+        setListFeedback({
+          ok: false,
+          text: res.error || 'No se pudo cambiar el estado del mozo.',
+        })
+        return
+      }
+      if (res.waiters) {
+        setWaiters(res.waiters)
+      } else {
+        await fetchWaiters()
+      }
+      setListFeedback({
+        ok: true,
+        text: !waiter.active
+          ? `Acceso reactivado para ${waiter.name}.`
+          : `Acceso desactivado al instante para ${waiter.name}.`,
+      })
     } finally {
       setBusyWaiterId(null)
     }
@@ -163,19 +259,32 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
     setBusyWaiterId(waiter.id)
     setFormError(null)
     setFormSuccess(null)
+    setListFeedback(null)
     try {
       const res = await realtimeStore.deleteWaiter(tenant.id, waiter.id)
       if (!res.ok) {
-        setFormError(res.error || 'No se pudo revocar el acceso del mozo.')
+        setListFeedback({
+          ok: false,
+          text: res.error || 'No se pudo revocar el acceso del mozo.',
+        })
         return
       }
       setConfirmDeleteId(null)
+      if (editingWaiterId === waiter.id) {
+        setEditingWaiterId(null)
+        setEditName('')
+        setEditPin('')
+        setEditError(null)
+      }
       if (res.waiters) {
         setWaiters(res.waiters)
       } else {
         await fetchWaiters()
       }
-      setFormSuccess(`Se revocó y eliminó el acceso de ${waiter.name}.`)
+      setListFeedback({
+        ok: true,
+        text: `Se revocó y eliminó el acceso de ${waiter.name}.`,
+      })
     } finally {
       setBusyWaiterId(null)
     }
@@ -300,7 +409,7 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
                 className="font-mono tracking-[0.28em] text-base font-semibold"
               />
               <p className="text-[11px] text-muted-foreground">
-                Debe ser distinto al PIN de Caja y no repetirse con otro mozo.
+                Debe ser distinto a la contraseña de gestión y no repetirse con otro mozo.
               </p>
             </div>
 
@@ -390,6 +499,32 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
             </Button>
           </div>
 
+          <AnimatePresence initial={false}>
+            {listFeedback && (
+              <motion.div
+                key={`list-feedback-${listFeedback.text}`}
+                data-testid="waiter-action-feedback"
+                role={listFeedback.ok ? 'status' : 'alert'}
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                className={cn(
+                  'rounded-xl border px-3.5 py-2.5 text-xs font-medium flex items-start gap-2',
+                  listFeedback.ok
+                    ? 'border-status-free/35 bg-free-soft text-foreground'
+                    : 'border-status-bill/40 bg-bill-soft text-status-bill'
+                )}
+              >
+                {listFeedback.ok ? (
+                  <CheckCircle2 className="size-4 text-status-free shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                )}
+                <span>{listFeedback.text}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           {loadError && (
             <Card className="p-4 border-status-bill/40 bg-bill-soft text-xs font-medium text-status-bill flex items-center gap-2">
               <AlertCircle className="size-4 shrink-0" />
@@ -417,6 +552,7 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
             <div className="space-y-3">
               {waiters.map((waiter) => {
                 const isBusy = busyWaiterId === waiter.id
+                const isEditing = editingWaiterId === waiter.id
                 const isConfirmingDelete = confirmDeleteId === waiter.id
                 const initials = waiter.name
                   .split(' ')
@@ -430,110 +566,258 @@ export function WaitersManagerPanel({ tenant }: WaitersManagerPanelProps) {
                     key={waiter.id}
                     data-testid={`waiter-row-${waiter.id}`}
                     className={cn(
-                      'p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 transition-opacity',
+                      'p-4 space-y-3.5 transition-opacity',
                       !waiter.active && 'opacity-75 bg-subtle/40'
                     )}
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div
-                        className={cn(
-                          'size-11 rounded-full flex items-center justify-center text-xs font-bold shrink-0',
-                          waiter.active
-                            ? 'bg-primary text-primary-foreground'
-                            : 'bg-subtle text-muted-foreground border border-border'
-                        )}
-                      >
-                        {initials || 'MZ'}
-                      </div>
-
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-bold text-foreground truncate">
-                            {waiter.name}
-                          </p>
-                          <Badge variant={waiter.active ? 'free' : 'outline'}>
-                            {waiter.active ? 'Activo' : 'Inactivo'}
-                          </Badge>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className={cn(
+                            'size-11 rounded-full flex items-center justify-center text-xs font-bold shrink-0',
+                            waiter.active
+                              ? 'bg-primary text-primary-foreground'
+                              : 'bg-subtle text-muted-foreground border border-border'
+                          )}
+                        >
+                          {initials || 'MZ'}
                         </div>
 
-                        <p className="text-xs text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                          <span className="font-semibold text-foreground tabular-nums">
-                            {waiter.deliveredToday}{' '}
-                            {waiter.deliveredToday === 1 ? 'entrega hoy' : 'entregas hoy'}
-                          </span>
-                          {waiter.deliveredTotal > waiter.deliveredToday && (
-                            <span className="tabular-nums">
-                              · {waiter.deliveredTotal} totales
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-bold text-foreground truncate">
+                              {waiter.name}
+                            </p>
+                            <Badge variant={waiter.active ? 'free' : 'outline'}>
+                              {waiter.active ? 'Activo' : 'Inactivo'}
+                            </Badge>
+                          </div>
+
+                          <p className="text-xs text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                            <span className="font-semibold text-foreground tabular-nums">
+                              {waiter.deliveredToday}{' '}
+                              {waiter.deliveredToday === 1 ? 'entrega hoy' : 'entregas hoy'}
                             </span>
-                          )}
-                          {waiter.alertsHandled > 0 && (
-                            <span className="tabular-nums">
-                              · {waiter.alertsHandled}{' '}
-                              {waiter.alertsHandled === 1 ? 'llamado' : 'llamados'}
-                            </span>
-                          )}
-                          <span>· Alta {formatShortDate(waiter.createdAt)}</span>
-                        </p>
+                            {waiter.deliveredTotal > waiter.deliveredToday && (
+                              <span className="tabular-nums">
+                                · {waiter.deliveredTotal} totales
+                              </span>
+                            )}
+                            {waiter.alertsHandled > 0 && (
+                              <span className="tabular-nums">
+                                · {waiter.alertsHandled}{' '}
+                                {waiter.alertsHandled === 1 ? 'llamado' : 'llamados'}
+                              </span>
+                            )}
+                            <span>· Alta {formatShortDate(waiter.createdAt)}</span>
+                          </p>
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={waiter.active ? 'outline' : 'default'}
-                        data-testid={`toggle-waiter-${waiter.id}`}
-                        disabled={isBusy}
-                        onClick={() => void handleToggleActive(waiter)}
-                        className="min-h-11"
-                      >
-                        {isBusy ? (
-                          <Loader2 className="size-3.5 animate-spin" />
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={isEditing ? 'secondary' : 'outline'}
+                          data-testid={`waiter-edit-${waiter.id}`}
+                          disabled={isBusy}
+                          onClick={() => handleStartEdit(waiter)}
+                          className="min-h-11"
+                        >
+                          <Pencil className="size-3.5" />
+                          Editar / Resetear PIN
+                        </Button>
+
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={waiter.active ? 'outline' : 'default'}
+                          data-testid={`toggle-waiter-${waiter.id}`}
+                          disabled={isBusy}
+                          onClick={() => void handleToggleActive(waiter)}
+                          className="min-h-11"
+                        >
+                          {isBusy && !savingEdit ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Power className="size-3.5" />
+                          )}
+                          {waiter.active ? 'Desactivar' : 'Activar'}
+                        </Button>
+
+                        {isConfirmingDelete ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="destructive"
+                              data-testid={`confirm-delete-waiter-${waiter.id}`}
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteWaiter(waiter)}
+                              className="min-h-11"
+                            >
+                              Confirmar baja
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="min-h-11"
+                            >
+                              Cancelar
+                            </Button>
+                          </div>
                         ) : (
-                          <Power className="size-3.5" />
-                        )}
-                        {waiter.active ? 'Desactivar' : 'Activar'}
-                      </Button>
-
-                      {isConfirmingDelete ? (
-                        <div className="inline-flex items-center gap-1.5">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="destructive"
-                            data-testid={`confirm-delete-waiter-${waiter.id}`}
-                            disabled={isBusy}
-                            onClick={() => void handleDeleteWaiter(waiter)}
-                            className="min-h-11"
-                          >
-                            Confirmar baja
-                          </Button>
                           <Button
                             type="button"
                             size="sm"
                             variant="ghost"
+                            data-testid={`delete-waiter-${waiter.id}`}
                             disabled={isBusy}
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="min-h-11"
+                            onClick={() => {
+                              if (isEditing) {
+                                handleCancelEdit()
+                              }
+                              setConfirmDeleteId(waiter.id)
+                            }}
+                            aria-label={`Eliminar acceso de ${waiter.name}`}
+                            className="min-h-11 text-muted-foreground hover:text-status-bill"
                           >
-                            Cancelar
+                            <Trash2 className="size-4" />
                           </Button>
-                        </div>
-                      ) : (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          data-testid={`delete-waiter-${waiter.id}`}
-                          disabled={isBusy}
-                          onClick={() => setConfirmDeleteId(waiter.id)}
-                          aria-label={`Eliminar acceso de ${waiter.name}`}
-                          className="min-h-11 text-muted-foreground hover:text-status-bill"
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
-                      )}
+                        )}
+                      </div>
                     </div>
+
+                    <AnimatePresence initial={false}>
+                      {isEditing && (
+                        <motion.div
+                          key={`edit-panel-${waiter.id}`}
+                          data-testid="waiter-edit-panel"
+                          initial={{ opacity: 0, y: -6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{
+                            opacity: 0,
+                            y: -4,
+                            transition: { duration: 0.14, ease: 'easeIn' },
+                          }}
+                          className="border-t border-border pt-3.5"
+                        >
+                          <form
+                            onSubmit={(e) => void handleSaveEdit(e, waiter)}
+                            className="rounded-xl border border-primary/25 bg-subtle/45 p-4 space-y-3.5"
+                            noValidate
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                                <Pencil className="size-3.5 text-primary" />
+                                Editando a {waiter.name}
+                              </p>
+                              <span className="text-[11px] text-muted-foreground">
+                                El nuevo PIN reemplaza al actual al instante
+                              </span>
+                            </div>
+
+                            <div className="grid sm:grid-cols-2 gap-3">
+                              <div className="space-y-1.5">
+                                <label
+                                  htmlFor={`waiter-edit-name-${waiter.id}`}
+                                  className="text-xs font-semibold text-foreground"
+                                >
+                                  Nombre
+                                </label>
+                                <Input
+                                  id={`waiter-edit-name-${waiter.id}`}
+                                  data-testid="waiter-edit-name"
+                                  value={editName}
+                                  onChange={(e) => setEditName(e.target.value)}
+                                  placeholder="Nombre del mozo"
+                                  maxLength={60}
+                                  autoComplete="off"
+                                  disabled={savingEdit}
+                                />
+                              </div>
+
+                              <div className="space-y-1.5">
+                                <label
+                                  htmlFor={`waiter-edit-pin-${waiter.id}`}
+                                  className="text-xs font-semibold text-foreground flex items-center gap-1.5"
+                                >
+                                  <KeyRound className="size-3.5 text-secondary" />
+                                  Nuevo PIN de 4 dígitos (opcional)
+                                </label>
+                                <Input
+                                  id={`waiter-edit-pin-${waiter.id}`}
+                                  data-testid="waiter-edit-pin"
+                                  type="text"
+                                  inputMode="numeric"
+                                  pattern="[0-9]*"
+                                  maxLength={4}
+                                  value={editPin}
+                                  onChange={(e) =>
+                                    setEditPin(e.target.value.replace(/\D/g, '').slice(0, 4))
+                                  }
+                                  placeholder="Dejá vacío para mantener el actual"
+                                  autoComplete="off"
+                                  disabled={savingEdit}
+                                  className={cn(
+                                    editPin
+                                      ? 'font-mono tracking-[0.28em] text-base font-semibold'
+                                      : 'text-xs'
+                                  )}
+                                />
+                              </div>
+                            </div>
+
+                            {editError && (
+                              <div
+                                role="alert"
+                                data-testid="waiter-edit-error"
+                                className="rounded-xl border border-status-bill/40 bg-bill-soft px-3 py-2 text-xs font-medium text-status-bill flex items-start gap-2"
+                              >
+                                <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                                <span>{editError}</span>
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                data-testid="waiter-edit-cancel"
+                                disabled={savingEdit}
+                                onClick={handleCancelEdit}
+                                className="min-h-11"
+                              >
+                                Cancelar
+                              </Button>
+                              <Button
+                                type="submit"
+                                size="sm"
+                                data-testid="waiter-edit-save"
+                                disabled={savingEdit}
+                                className="min-h-11"
+                              >
+                                {savingEdit ? (
+                                  <>
+                                    <Loader2 className="size-3.5 animate-spin" />
+                                    Guardando…
+                                  </>
+                                ) : (
+                                  <>
+                                    <Check className="size-3.5" />
+                                    Guardar cambios
+                                  </>
+                                )}
+                              </Button>
+                            </div>
+                          </form>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
                   </Card>
                 )
               })}

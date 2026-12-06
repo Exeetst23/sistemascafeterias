@@ -2,6 +2,8 @@ import { resolveTenant } from '@/config/tenants'
 import type {
   AdminLoginResult,
   CartItem,
+  ClubCampaignEmailPayload,
+  ClubCampaignEmailResult,
   ClubMember,
   ClubSession,
   GeoCoords,
@@ -17,11 +19,13 @@ import type {
   TableState,
   TenantPublicSettings,
   TenantRuntimeState,
+  TenantSettingsUpdatePayload,
   VerifyAdminPinResult,
   VerifyOtpResult,
   WaiterAuthResult,
   WaiterProfile,
   WaiterSession,
+  WaiterUpdatePayload,
 } from '@/types/domain'
 
 export type SyncMode = 'cloud' | 'local'
@@ -94,8 +98,14 @@ export interface RealtimeRepository {
   deleteMenuItem(tenantId: string, itemId: string): Promise<MenuMutationResult>
   updateTenantSettings(
     tenantId: string,
-    payload: { requireGeofence: boolean }
-  ): Promise<{ ok: boolean; settings?: TenantPublicSettings; error?: string }>
+    payload: TenantSettingsUpdatePayload
+  ): Promise<{
+    ok: boolean
+    settings?: TenantPublicSettings
+    code?: string
+    occupiedTables?: number[]
+    error?: string
+  }>
 
   // Gestión de Mozos (Admin Bearer) y Operaciones de Salón (Mozo Bearer)
   authenticateWaiterPin(tenantId: string, pin: string): Promise<WaiterAuthResult>
@@ -107,6 +117,11 @@ export interface RealtimeRepository {
   createWaiter(
     tenantId: string,
     payload: { name: string; pin: string }
+  ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }>
+  updateWaiter(
+    tenantId: string,
+    waiterId: string,
+    payload: WaiterUpdatePayload
   ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }>
   toggleWaiterActive(
     tenantId: string,
@@ -180,6 +195,10 @@ export interface RealtimeRepository {
     pointsDelta: number,
     reason?: string
   ): Promise<boolean>
+  sendClubCampaignEmail(
+    tenantId: string,
+    payload: ClubCampaignEmailPayload
+  ): Promise<ClubCampaignEmailResult>
   acknowledgeAlerts(tenantId: string): Promise<boolean>
   resetDemo(tenantId: string): Promise<TenantRuntimeState>
 
@@ -438,6 +457,8 @@ function createInitialState(tenantId: string): TenantRuntimeState {
     settings: {
       requireGeofence: false,
       location: tenant.location,
+      tableCount: tenant.tableCount,
+      loyaltyConfig: tenant.loyaltyConfig,
     },
     updatedAt: new Date().toISOString(),
   }
@@ -451,13 +472,28 @@ function normalizeRuntimeState(
   const menu = Array.isArray(state.menu)
     ? state.menu
     : tenant.menu.map((m, idx) => ({ ...m, inStock: true, sortOrder: idx * 10 }))
-  const settings: TenantPublicSettings =
-    state.settings && state.settings.location
-      ? state.settings
-      : {
-          requireGeofence: false,
-          location: tenant.location,
-        }
+  const rawSettings = state.settings as Partial<TenantPublicSettings> | undefined
+  const tableCount =
+    typeof rawSettings?.tableCount === 'number' &&
+    Number.isInteger(rawSettings.tableCount) &&
+    rawSettings.tableCount >= 1 &&
+    rawSettings.tableCount <= 60
+      ? rawSettings.tableCount
+      : tenant.tableCount
+  const loyaltyConfig =
+    rawSettings?.loyaltyConfig &&
+    typeof rawSettings.loyaltyConfig.arsPerPoint === 'number' &&
+    typeof rawSettings.loyaltyConfig.welcomeBonusPoints === 'number' &&
+    Array.isArray(rawSettings.loyaltyConfig.rewards)
+      ? rawSettings.loyaltyConfig
+      : tenant.loyaltyConfig
+  const settings: TenantPublicSettings = {
+    requireGeofence: Boolean(rawSettings?.requireGeofence),
+    location: rawSettings?.location ?? tenant.location,
+    tableCount,
+    loyaltyConfig,
+    ...(rawSettings?.updatedAt ? { updatedAt: rawSettings.updatedAt } : {}),
+  }
   return {
     ...state,
     menu,
@@ -848,8 +884,14 @@ class CloudRealtimeStore implements RealtimeRepository {
 
   async updateTenantSettings(
     tenantId: string,
-    payload: { requireGeofence: boolean }
-  ): Promise<{ ok: boolean; settings?: TenantPublicSettings; error?: string }> {
+    payload: TenantSettingsUpdatePayload
+  ): Promise<{
+    ok: boolean
+    settings?: TenantPublicSettings
+    code?: string
+    occupiedTables?: number[]
+    error?: string
+  }> {
     const resolved = resolveTenant(tenantId).id
     const token = this.getStoredAdminToken(resolved)
     if (!token || typeof fetch === 'undefined') {
@@ -881,11 +923,18 @@ class CloudRealtimeStore implements RealtimeRepository {
         ok?: boolean
         settings?: TenantPublicSettings
         state?: TenantRuntimeState
+        code?: string
+        occupiedTables?: number[]
         error?: string
       }
 
       if (!res.ok || !data.ok) {
-        return { ok: false, error: data.error || 'No se pudo actualizar la configuración.' }
+        return {
+          ok: false,
+          code: data.code,
+          occupiedTables: data.occupiedTables,
+          error: data.error || 'No se pudo actualizar la configuración.',
+        }
       }
 
       if (isValidState(data.state)) {
@@ -1793,6 +1842,88 @@ class CloudRealtimeStore implements RealtimeRepository {
     return res.ok
   }
 
+  async sendClubCampaignEmail(
+    tenantId: string,
+    payload: ClubCampaignEmailPayload
+  ): Promise<ClubCampaignEmailResult> {
+    const resolved = resolveTenant(tenantId).id
+    const adminToken = this.getStoredAdminToken(resolved)
+    if (!adminToken || typeof fetch === 'undefined') {
+      return {
+        ok: false,
+        sentCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        totalEligible: 0,
+        error: 'Sesión de administrador requerida.',
+      }
+    }
+
+    try {
+      const res = await fetchWithTimeout(
+        `${apiBase(resolved)}/club/campaign-email`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify(payload),
+        },
+        30_000
+      )
+
+      if (res.status === 401) {
+        this.clearAdminToken(resolved)
+      }
+
+      if (!isJsonResponse(res)) {
+        return {
+          ok: false,
+          sentCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          totalEligible: 0,
+          error: 'El servidor no respondió correctamente al enviar la campaña.',
+        }
+      }
+
+      const data = (await res.json()) as Partial<ClubCampaignEmailResult>
+      if (!res.ok) {
+        return {
+          ok: false,
+          sentCount: Number(data.sentCount ?? 0),
+          failedCount: Number(data.failedCount ?? 0),
+          skippedCount: Number(data.skippedCount ?? 0),
+          totalEligible: Number(data.totalEligible ?? 0),
+          results: data.results,
+          provider: data.provider,
+          error: data.error || 'No se pudo enviar la campaña por correo.',
+        }
+      }
+
+      return {
+        ok: Boolean(data.ok),
+        sentCount: Number(data.sentCount ?? 0),
+        failedCount: Number(data.failedCount ?? 0),
+        skippedCount: Number(data.skippedCount ?? 0),
+        totalEligible: Number(data.totalEligible ?? 0),
+        results: data.results ?? [],
+        provider: data.provider,
+        ...(data.error ? { error: data.error } : {}),
+      }
+    } catch {
+      return {
+        ok: false,
+        sentCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        totalEligible: 0,
+        error: 'Sin conexión con el servidor al enviar la campaña.',
+      }
+    }
+  }
+
   registerClubMember(tenantId: string, name: string, whatsapp: string): ClubMember {
     const tenant = resolveTenant(tenantId)
     const state = this.getState(tenant.id)
@@ -2094,10 +2225,10 @@ class CloudRealtimeStore implements RealtimeRepository {
     }
   }
 
-  async toggleWaiterActive(
+  async updateWaiter(
     tenantId: string,
     waiterId: string,
-    active: boolean
+    payload: WaiterUpdatePayload
   ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }> {
     const resolved = resolveTenant(tenantId).id
     const adminToken = this.getStoredAdminToken(resolved)
@@ -2114,14 +2245,14 @@ class CloudRealtimeStore implements RealtimeRepository {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${adminToken}`,
           },
-          body: JSON.stringify({ active }),
+          body: JSON.stringify(payload),
         }
       )
       if (res.status === 401) {
         this.clearAdminToken(resolved)
       }
       if (!isJsonResponse(res)) {
-        return { ok: false, error: 'No se pudo actualizar el estado del mozo.' }
+        return { ok: false, error: 'No se pudo actualizar los datos del mozo.' }
       }
       const data = (await res.json()) as {
         ok?: boolean
@@ -2136,6 +2267,14 @@ class CloudRealtimeStore implements RealtimeRepository {
     } catch {
       return { ok: false, error: 'Sin conexión con el servidor.' }
     }
+  }
+
+  toggleWaiterActive(
+    tenantId: string,
+    waiterId: string,
+    active: boolean
+  ): Promise<{ ok: boolean; waiter?: WaiterProfile; waiters?: WaiterProfile[]; error?: string }> {
+    return this.updateWaiter(tenantId, waiterId, { active })
   }
 
   async deleteWaiter(

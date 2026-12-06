@@ -2,11 +2,14 @@ import { getTenantExact } from '../src/config/tenants'
 import { resolveTenantDefaultAdminPassword } from './tenantSecrets'
 import type {
   CartItem,
+  ClubCampaignRecipientResult,
   ClubMember,
+  ClubReward,
   CustomizationGroup,
   GeoCoords,
   ItemBadge,
   LiveAlert,
+  LoyaltyConfig,
   MenuCategoryId,
   MenuItem,
   Order,
@@ -70,6 +73,10 @@ interface TenantSettingsRow {
   admin_password_hash: string
   admin_salt: string
   require_geofence: number
+  table_count?: number | null
+  ars_per_point?: number | null
+  welcome_bonus_points?: number | null
+  rewards_json?: string | null
   updated_at: string
 }
 
@@ -190,6 +197,17 @@ const IDEMPOTENCY_TTL_MS = 5 * 60_000
 const MAX_ORDER_ITEMS = 40
 const MAX_ITEM_QUANTITY = 25
 
+const MIN_TABLE_COUNT = 1
+const MAX_TABLE_COUNT = 60
+const MIN_ARS_PER_POINT = 100
+const MAX_ARS_PER_POINT = 100_000
+const MIN_WELCOME_BONUS_POINTS = 0
+const MAX_WELCOME_BONUS_POINTS = 1_000
+const MAX_LOYALTY_REWARDS = 20
+const MAX_REWARD_POINTS_COST = 100_000
+const CAMPAIGN_INACTIVE_DAYS = 30
+const CAMPAIGN_MAX_RECIPIENTS = 40
+
 const PAYMENT_LABELS: Record<PaymentMethod, string> = {
   efectivo: 'Efectivo',
   transferencia: 'Transferencia / QR',
@@ -289,7 +307,9 @@ async function timingSafeEqualString(provided: string, expected: string): Promis
 }
 
 type WorkerEnv = Env & {
+  APPS_SCRIPT_MAIL_URL?: string
   APPS_SCRIPT_MAIL_SECRET?: string
+  RESEND_API_KEY?: string
   TENANT_ADMIN_PINS_JSON?: string
   AUTH_HMAC_SECRET?: string
   TENANT_ADMIN_PASSWORDS_JSON?: string
@@ -557,14 +577,235 @@ function mapMenuItemRow(row: MenuItemRow): MenuItem {
   }
 }
 
-function mapTenantSettingsToPublic(
+function clampInteger(
+  raw: number | null | undefined,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  if (raw === null || raw === undefined) return fallback
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return fallback
+  return Math.max(min, Math.min(max, Math.round(num)))
+}
+
+function parseRewardsJson(
+  raw: string | null | undefined,
+  fallbackRewards: ClubReward[]
+): ClubReward[] {
+  if (typeof raw !== 'string') return fallbackRewards
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return fallbackRewards
+    const cleaned: ClubReward[] = []
+    for (const item of parsed.slice(0, MAX_LOYALTY_REWARDS)) {
+      if (!item || typeof item !== 'object') continue
+      const candidate = item as Partial<ClubReward>
+      const id = typeof candidate.id === 'string' ? candidate.id.trim().slice(0, 64) : ''
+      const title = typeof candidate.title === 'string' ? candidate.title.trim().slice(0, 80) : ''
+      const cost =
+        typeof candidate.pointsCost === 'number' && Number.isFinite(candidate.pointsCost)
+          ? Math.round(candidate.pointsCost)
+          : Number.NaN
+      const description =
+        typeof candidate.description === 'string' ? candidate.description.trim().slice(0, 200) : ''
+      if (
+        id.length > 0 &&
+        title.length >= 2 &&
+        Number.isInteger(cost) &&
+        cost >= 1 &&
+        cost <= MAX_REWARD_POINTS_COST
+      ) {
+        cleaned.push({ id, title, pointsCost: cost, description })
+      }
+    }
+    return cleaned
+  } catch {
+    return fallbackRewards
+  }
+}
+
+function parseTenantPublicSettings(
   row: TenantSettingsRow,
   tenant: TenantConfig
 ): TenantPublicSettings {
+  const tableCount = clampInteger(
+    row.table_count,
+    MIN_TABLE_COUNT,
+    MAX_TABLE_COUNT,
+    clampInteger(tenant.tableCount, MIN_TABLE_COUNT, MAX_TABLE_COUNT, 10)
+  )
+  const arsPerPoint = clampInteger(
+    row.ars_per_point,
+    MIN_ARS_PER_POINT,
+    MAX_ARS_PER_POINT,
+    clampInteger(tenant.loyaltyConfig.arsPerPoint, MIN_ARS_PER_POINT, MAX_ARS_PER_POINT, 1000)
+  )
+  const welcomeBonusPoints = clampInteger(
+    row.welcome_bonus_points,
+    MIN_WELCOME_BONUS_POINTS,
+    MAX_WELCOME_BONUS_POINTS,
+    clampInteger(
+      tenant.loyaltyConfig.welcomeBonusPoints,
+      MIN_WELCOME_BONUS_POINTS,
+      MAX_WELCOME_BONUS_POINTS,
+      15
+    )
+  )
+  const rewards = parseRewardsJson(row.rewards_json, tenant.loyaltyConfig.rewards)
+
   return {
     requireGeofence: Number(row.require_geofence) === 1,
     location: tenant.location,
+    tableCount,
+    loyaltyConfig: {
+      arsPerPoint,
+      welcomeBonusPoints,
+      rewards,
+    },
     updatedAt: row.updated_at,
+  }
+}
+
+function validateLoyaltyConfigPayload(
+  raw: unknown
+): { ok: true; value: LoyaltyConfig } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'loyaltyConfig debe ser un objeto válido.' }
+  }
+  const candidate = raw as {
+    arsPerPoint?: unknown
+    welcomeBonusPoints?: unknown
+    rewards?: unknown
+  }
+
+  if (
+    typeof candidate.arsPerPoint !== 'number' ||
+    !Number.isInteger(candidate.arsPerPoint) ||
+    candidate.arsPerPoint < MIN_ARS_PER_POINT ||
+    candidate.arsPerPoint > MAX_ARS_PER_POINT
+  ) {
+    return {
+      ok: false,
+      error: `arsPerPoint debe ser un entero entre ${MIN_ARS_PER_POINT} y ${MAX_ARS_PER_POINT}.`,
+    }
+  }
+
+  if (
+    typeof candidate.welcomeBonusPoints !== 'number' ||
+    !Number.isInteger(candidate.welcomeBonusPoints) ||
+    candidate.welcomeBonusPoints < MIN_WELCOME_BONUS_POINTS ||
+    candidate.welcomeBonusPoints > MAX_WELCOME_BONUS_POINTS
+  ) {
+    return {
+      ok: false,
+      error: `welcomeBonusPoints debe ser un entero entre ${MIN_WELCOME_BONUS_POINTS} y ${MAX_WELCOME_BONUS_POINTS}.`,
+    }
+  }
+
+  if (!Array.isArray(candidate.rewards) || candidate.rewards.length > MAX_LOYALTY_REWARDS) {
+    return {
+      ok: false,
+      error: `rewards debe ser una lista de entre 0 y ${MAX_LOYALTY_REWARDS} premios.`,
+    }
+  }
+
+  const seenIds = new Set<string>()
+  const cleanedRewards: ClubReward[] = []
+
+  for (const rawReward of candidate.rewards) {
+    if (!rawReward || typeof rawReward !== 'object' || Array.isArray(rawReward)) {
+      return { ok: false, error: 'Cada premio debe tener un formato válido.' }
+    }
+    const r = rawReward as {
+      id?: unknown
+      title?: unknown
+      pointsCost?: unknown
+      description?: unknown
+    }
+
+    const rawTitle = typeof r.title === 'string' ? r.title.trim() : ''
+    if (rawTitle.length < 2 || rawTitle.length > 80) {
+      return {
+        ok: false,
+        error: 'Cada premio requiere un título de entre 2 y 80 caracteres.',
+      }
+    }
+
+    if (
+      typeof r.pointsCost !== 'number' ||
+      !Number.isInteger(r.pointsCost) ||
+      r.pointsCost < 1 ||
+      r.pointsCost > MAX_REWARD_POINTS_COST
+    ) {
+      return {
+        ok: false,
+        error: `El costo en puntos de "${rawTitle}" debe ser un entero entre 1 y ${MAX_REWARD_POINTS_COST}.`,
+      }
+    }
+
+    if (r.description !== undefined && r.description !== null && typeof r.description !== 'string') {
+      return {
+        ok: false,
+        error: `La descripción de "${rawTitle}" debe ser texto.`,
+      }
+    }
+    const rawDesc = typeof r.description === 'string' ? r.description.trim() : ''
+    if (rawDesc.length > 200) {
+      return {
+        ok: false,
+        error: `La descripción de "${rawTitle}" no puede superar los 200 caracteres.`,
+      }
+    }
+
+    let id =
+      typeof r.id === 'string' && r.id.trim().length > 0
+        ? r.id.trim().slice(0, 64)
+        : `rew_${crypto.randomUUID().slice(0, 8)}`
+    if (seenIds.has(id)) {
+      id = `rew_${crypto.randomUUID().slice(0, 8)}`
+    }
+    seenIds.add(id)
+
+    cleanedRewards.push({
+      id,
+      title: rawTitle,
+      pointsCost: r.pointsCost,
+      description: rawDesc,
+    })
+  }
+
+  return {
+    ok: true,
+    value: {
+      arsPerPoint: candidate.arsPerPoint,
+      welcomeBonusPoints: candidate.welcomeBonusPoints,
+      rewards: cleanedRewards,
+    },
+  }
+}
+
+async function ensureTenantTables(
+  db: D1Database,
+  tenantId: string,
+  tableCount: number
+): Promise<void> {
+  const safeCount = clampInteger(tableCount, MIN_TABLE_COUNT, MAX_TABLE_COUNT, 10)
+  const now = new Date().toISOString()
+  const statements: D1PreparedStatement[] = []
+  for (let tableNum = 1; tableNum <= safeCount; tableNum++) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO tables_state
+            (tenant_id, table_number, status, payment_method, waiter_called_at, bill_requested_at, updated_at)
+           VALUES (?, ?, 'free', NULL, NULL, NULL, ?)`
+        )
+        .bind(tenantId, tableNum, now)
+    )
+  }
+  if (statements.length > 0) {
+    await db.batch(statements)
   }
 }
 
@@ -617,7 +858,9 @@ async function ensureTenantCatalogAndSettings(
     })
   }
 
-  let insertedSettings = false
+  let needsReloadSettings = false
+  const defaultRewardsJson = JSON.stringify(tenant.loyaltyConfig.rewards)
+
   if (!settingsRow) {
     const defaultPwd =
       resolveTenantDefaultAdminPassword(
@@ -632,19 +875,46 @@ async function ensureTenantCatalogAndSettings(
       db
         .prepare(
           `INSERT OR IGNORE INTO tenant_settings
-            (tenant_id, admin_password_hash, admin_salt, require_geofence, updated_at)
-           VALUES (?, ?, ?, 0, ?)`
+            (tenant_id, admin_password_hash, admin_salt, require_geofence, table_count, ars_per_point, welcome_bonus_points, rewards_json, updated_at)
+           VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)`
         )
-        .bind(tenant.id, hash, salt, now)
+        .bind(
+          tenant.id,
+          hash,
+          salt,
+          tenant.tableCount,
+          tenant.loyaltyConfig.arsPerPoint,
+          tenant.loyaltyConfig.welcomeBonusPoints,
+          defaultRewardsJson,
+          now
+        )
     )
-    insertedSettings = true
+    needsReloadSettings = true
+  } else if (settingsRow.rewards_json === null || settingsRow.rewards_json === undefined) {
+    seedStatements.push(
+      db
+        .prepare(
+          `UPDATE tenant_settings
+           SET table_count = ?, ars_per_point = ?, welcome_bonus_points = ?, rewards_json = ?, updated_at = ?
+           WHERE tenant_id = ? AND rewards_json IS NULL`
+        )
+        .bind(
+          tenant.tableCount,
+          tenant.loyaltyConfig.arsPerPoint,
+          tenant.loyaltyConfig.welcomeBonusPoints,
+          defaultRewardsJson,
+          now,
+          tenant.id
+        )
+    )
+    needsReloadSettings = true
   }
 
   if (seedStatements.length > 0) {
     await db.batch(seedStatements)
   }
 
-  if (insertedSettings || !settingsRow) {
+  if (needsReloadSettings || !settingsRow) {
     const freshRow = await db
       .prepare('SELECT * FROM tenant_settings WHERE tenant_id = ? LIMIT 1')
       .bind(tenant.id)
@@ -1469,9 +1739,267 @@ function buildOtpEmailHtml(tenant: TenantConfig, guestName: string, code: string
 </html>`
 }
 
-async function seedTenantDemo(db: D1Database, tenant: TenantConfig): Promise<void> {
+interface TransactionalEmailInput {
+  to: string
+  subject: string
+  html: string
+  senderName?: string
+  resendSubject?: string
+}
+
+type TransactionalEmailResult =
+  | { ok: true; provider: 'apps_script' | 'resend' }
+  | { ok: false; provider: 'apps_script' | 'resend' | 'none'; reason: string; status?: number }
+
+function personalizeCampaignTemplate(
+  template: string,
+  tenant: TenantConfig,
+  member: ClubMember
+): string {
+  const firstName = member.name.trim().split(/\s+/)[0] || member.name.trim() || 'Socio'
+  return template
+    .replace(/\{\{\s*nombre\s*\}\}/gi, firstName)
+    .replace(/\{\{\s*puntos\s*\}\}/gi, String(member.points))
+    .replace(/\{\{\s*local\s*\}\}/gi, tenant.name)
+}
+
+function buildCampaignEmailHtml(
+  tenant: TenantConfig,
+  member: ClubMember,
+  personalizedSubject: string,
+  personalizedMessage: string
+): string {
+  const safeSubject = escapeHtml(personalizedSubject)
+  const safeBrand = escapeHtml(tenant.name)
+  const safeClub = escapeHtml(tenant.club.name)
+  const safeAddress = escapeHtml(`${tenant.address} · ${tenant.city}`)
+  const safeHours = escapeHtml(tenant.hours)
+  const safeMemberName = escapeHtml(member.name)
+
+  const paragraphs = personalizedMessage
+    .trim()
+    .split(/\r?\n\s*\r?\n/)
+    .map((block) => block.trim())
+    .filter((block) => block.length > 0)
+    .map((block) => {
+      const escapedLines = escapeHtml(block).replace(/\r?\n/g, '<br />')
+      return `<p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#2B241E;">${escapedLines}</p>`
+    })
+    .join('\n          ')
+
+  return `<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>${safeSubject}</title>
+  </head>
+  <body style="margin:0;padding:24px 12px;background-color:#FAF7F2;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#2B241E;">
+    <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:520px;margin:0 auto;background-color:#FFFFFF;border-radius:16px;overflow:hidden;border:1px solid #E8DFD3;">
+      <tr>
+        <td style="background-color:#1C4A3B;padding:28px 24px;text-align:center;">
+          <p style="margin:0;font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#E5C17B;font-weight:700;">
+            ${safeBrand} · ${safeClub}
+          </p>
+          <h1 style="margin:8px 0 0;font-size:21px;line-height:1.3;color:#FAF7F2;font-weight:700;">
+            ${safeSubject}
+          </h1>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:28px 24px;">
+          ${paragraphs}
+          <div style="margin:22px 0 0;background-color:#FAF7F2;border:1px solid #E8DFD3;border-radius:12px;padding:16px;text-align:center;">
+            <p style="margin:0 0 4px;font-size:12px;color:#6E6257;text-transform:uppercase;letter-spacing:1px;font-weight:600;">
+              Tu saldo actual · ${safeMemberName}
+            </p>
+            <p style="margin:0;font-size:24px;font-weight:800;color:#1C4A3B;">
+              ${member.points} puntos disponibles
+            </p>
+          </div>
+        </td>
+      </tr>
+      <tr>
+        <td style="background-color:#F4EEE4;padding:16px 24px;text-align:center;border-top:1px solid #E8DFD3;">
+          <p style="margin:0 0 4px;font-size:12px;color:#6E6257;font-weight:600;">
+            ${safeBrand} · ${safeAddress}
+          </p>
+          <p style="margin:0;font-size:11px;color:#8B7E72;">
+            ${safeHours}
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`
+}
+
+function getMailProviderConfig(env: WorkerEnv): {
+  appsScriptUrl: string
+  appsScriptSecret: string
+  resendKey: string
+  hasAppsScript: boolean
+  hasResend: boolean
+  hasAnyProvider: boolean
+} {
+  const appsScriptUrl =
+    typeof env.APPS_SCRIPT_MAIL_URL === 'string' ? env.APPS_SCRIPT_MAIL_URL.trim() : ''
+  const appsScriptSecret =
+    typeof env.APPS_SCRIPT_MAIL_SECRET === 'string' ? env.APPS_SCRIPT_MAIL_SECRET.trim() : ''
+  const resendKey = typeof env.RESEND_API_KEY === 'string' ? env.RESEND_API_KEY.trim() : ''
+  const hasAppsScript = Boolean(appsScriptUrl && appsScriptSecret)
+  const hasResend = Boolean(resendKey)
+  return {
+    appsScriptUrl,
+    appsScriptSecret,
+    resendKey,
+    hasAppsScript,
+    hasResend,
+    hasAnyProvider: hasAppsScript || hasResend,
+  }
+}
+
+async function sendTransactionalEmail(
+  env: WorkerEnv,
+  tenant: TenantConfig,
+  input: TransactionalEmailInput
+): Promise<TransactionalEmailResult> {
+  const cfg = getMailProviderConfig(env)
+  const senderName = input.senderName ?? `${tenant.name} · Club`
+  let appsScriptFailure: { reason: string; status?: number } | null = null
+
+  if (cfg.hasAppsScript) {
+    try {
+      const scriptRes = await fetch(cfg.appsScriptUrl, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          secret: cfg.appsScriptSecret,
+          to: input.to,
+          subject: input.subject,
+          html: input.html,
+          senderName,
+        }),
+      })
+
+      let scriptPayload: { ok?: boolean; error?: string } | null = null
+      try {
+        scriptPayload = (await scriptRes.json()) as { ok?: boolean; error?: string }
+      } catch {
+        // Ignorar cuerpo no-JSON
+      }
+
+      if (scriptRes.ok && scriptPayload?.ok === true) {
+        return { ok: true, provider: 'apps_script' }
+      }
+
+      const reason = String(scriptPayload?.error ?? `http_${scriptRes.status}`).slice(0, 160)
+      appsScriptFailure = { reason, status: scriptRes.status }
+      console.log(
+        JSON.stringify({
+          event: 'apps_script_fallback',
+          status: scriptRes.status,
+          reason,
+        })
+      )
+    } catch (scriptErr) {
+      const reason = scriptErr instanceof Error ? scriptErr.message : String(scriptErr)
+      appsScriptFailure = { reason, status: 0 }
+      console.log(
+        JSON.stringify({
+          event: 'apps_script_fallback',
+          status: 0,
+          reason,
+        })
+      )
+    }
+  }
+
+  if (cfg.hasResend) {
+    try {
+      const resendRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: `${tenant.name} <onboarding@resend.dev>`,
+          to: [input.to],
+          subject: input.resendSubject ?? input.subject,
+          html: input.html,
+        }),
+      })
+
+      if (resendRes.ok) {
+        return { ok: true, provider: 'resend' }
+      }
+
+      let reason = `http_${resendRes.status}`
+      try {
+        const errPayload = (await resendRes.json()) as { name?: string; message?: string }
+        if (errPayload?.name || errPayload?.message) {
+          reason = `${errPayload.name ?? 'resend_error'}: ${String(errPayload.message ?? '').slice(0, 160)}`
+        }
+      } catch {
+        // Ignorar cuerpo no-JSON
+      }
+
+      console.log(
+        JSON.stringify({
+          event: 'resend_fallback',
+          status: resendRes.status,
+          reason,
+        })
+      )
+
+      return { ok: false, provider: 'resend', reason, status: resendRes.status }
+    } catch (fetchErr) {
+      const reason = fetchErr instanceof Error ? fetchErr.message : String(fetchErr)
+      console.log(
+        JSON.stringify({
+          event: 'resend_fallback',
+          status: 0,
+          reason,
+        })
+      )
+      return { ok: false, provider: 'resend', reason, status: 0 }
+    }
+  }
+
+  if (appsScriptFailure) {
+    return {
+      ok: false,
+      provider: 'apps_script',
+      reason: appsScriptFailure.reason,
+      status: appsScriptFailure.status,
+    }
+  }
+
+  return {
+    ok: false,
+    provider: 'none',
+    reason:
+      cfg.appsScriptUrl && !cfg.appsScriptSecret ? 'missing_apps_script_secret' : 'no_mail_provider',
+  }
+}
+
+async function seedTenantDemo(
+  db: D1Database,
+  tenant: TenantConfig,
+  tableCountOverride?: number
+): Promise<void> {
   const tenantId = tenant.id
   const now = new Date().toISOString()
+  const resolvedTableCount = clampInteger(
+    tableCountOverride ?? tenant.tableCount,
+    MIN_TABLE_COUNT,
+    MAX_TABLE_COUNT,
+    10
+  )
 
   const firstCoffee = tenant.menu[0]
   const sweetItem = tenant.menu.find((m) => m.category === 'dulce') ?? tenant.menu[0]
@@ -1552,9 +2080,14 @@ async function seedTenantDemo(db: D1Database, tenant: TenantConfig): Promise<voi
     db.prepare('DELETE FROM idempotency_locks WHERE tenant_id = ?').bind(tenantId),
   ]
 
-  for (let tableNum = 1; tableNum <= tenant.tableCount; tableNum++) {
-    const status: TableStatus = tableNum === 2 || tableNum === 6 ? 'occupied' : 'free'
-    const updatedAt = tableNum === 2 ? order1Created : tableNum === 6 ? order2Created : now
+  const seedTable1 = resolvedTableCount >= 2 ? 2 : 1
+  const seedTable2 = resolvedTableCount >= 6 ? 6 : resolvedTableCount
+
+  for (let tableNum = 1; tableNum <= resolvedTableCount; tableNum++) {
+    const status: TableStatus =
+      tableNum === seedTable1 || tableNum === seedTable2 ? 'occupied' : 'free'
+    const updatedAt =
+      tableNum === seedTable1 ? order1Created : tableNum === seedTable2 ? order2Created : now
     statements.push(
       db
         .prepare(
@@ -1574,7 +2107,7 @@ async function seedTenantDemo(db: D1Database, tenant: TenantConfig): Promise<voi
       .bind(
         order1Id,
         tenantId,
-        2,
+        seedTable1,
         JSON.stringify(order1Items),
         order1Total,
         'preparing',
@@ -1590,7 +2123,7 @@ async function seedTenantDemo(db: D1Database, tenant: TenantConfig): Promise<voi
       .bind(
         order2Id,
         tenantId,
-        6,
+        seedTable2,
         JSON.stringify(order2Items),
         order2Total,
         'delivered',
@@ -1696,15 +2229,21 @@ async function ensureTenantInitialized(
   tenant: TenantConfig,
   env: WorkerEnv
 ): Promise<TenantSettingsRow> {
+  const settingsRow = await ensureTenantCatalogAndSettings(db, tenant, env)
+  const settings = parseTenantPublicSettings(settingsRow, tenant)
+
   const countRow = await db
     .prepare('SELECT COUNT(*) AS cnt FROM tables_state WHERE tenant_id = ?')
     .bind(tenant.id)
     .first<{ cnt: number }>()
 
-  if (!countRow || Number(countRow.cnt) === 0) {
-    await seedTenantDemo(db, tenant)
+  const existingTableRows = Number(countRow?.cnt ?? 0)
+  if (existingTableRows === 0) {
+    await seedTenantDemo(db, tenant, settings.tableCount)
+  } else if (existingTableRows < settings.tableCount) {
+    await ensureTenantTables(db, tenant.id, settings.tableCount)
   }
-  return ensureTenantCatalogAndSettings(db, tenant, env)
+  return settingsRow
 }
 
 async function loadTenantState(
@@ -1714,6 +2253,8 @@ async function loadTenantState(
   options?: { includeClubMembers?: boolean }
 ): Promise<TenantRuntimeState> {
   const settingsRow = await ensureTenantInitialized(db, tenant, env)
+  const settings = parseTenantPublicSettings(settingsRow, tenant)
+  const activeTableCount = settings.tableCount
   const tenantId = tenant.id
   const includeClubMembers = options?.includeClubMembers === true
 
@@ -1775,7 +2316,7 @@ async function loadTenantState(
   })
 
   const tables: Record<number, TableState> = {}
-  for (let i = 1; i <= tenant.tableCount; i++) {
+  for (let i = 1; i <= activeTableCount; i++) {
     tables[i] = {
       tableNumber: i,
       status: 'free',
@@ -1786,7 +2327,7 @@ async function loadTenantState(
 
   for (const row of tableRows) {
     const num = Number(row.table_number)
-    if (num < 1 || num > tenant.tableCount) continue
+    if (num < 1 || num > activeTableCount) continue
     tables[num] = {
       tableNumber: num,
       status: row.status,
@@ -1802,7 +2343,7 @@ async function loadTenantState(
   for (const row of orderRows) {
     if (Number(row.is_closed) === 0) {
       const num = Number(row.table_number)
-      if (num < 1 || num > tenant.tableCount) continue
+      if (num < 1 || num > activeTableCount) continue
       const current = tables[num] ?? {
         tableNumber: num,
         status: 'occupied' as TableStatus,
@@ -1829,7 +2370,6 @@ async function loadTenantState(
   }))
 
   const menu: MenuItem[] = menuRows.map(mapMenuItemRow)
-  const settings = mapTenantSettingsToPublic(settingsRow, tenant)
 
   return {
     tenantId,
@@ -2159,25 +2699,147 @@ export default {
         })
       }
 
-      // PATCH /api/:tenantId/settings (Solo Admin Bearer)
+      // PATCH /api/:tenantId/settings (Solo Admin Bearer — geocerca, mesas dinámicas y loyalty D1)
       if (resource === 'settings' && segments.length === 3 && request.method === 'PATCH') {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
-        await ensureTenantCatalogAndSettings(env.DB, tenant, env)
-        const body = await readJsonBody<{ requireGeofence?: unknown }>(request)
-        if (typeof body?.requireGeofence !== 'boolean') {
-          return errorResponse('Indicá requireGeofence como booleano válido.')
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const currentSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const body = await readJsonBody<{
+          requireGeofence?: unknown
+          tableCount?: unknown
+          loyaltyConfig?: unknown
+        }>(request)
+
+        if (!body || typeof body !== 'object') {
+          return errorResponse('Datos de configuración inválidos.')
+        }
+
+        const hasGeofence = body.requireGeofence !== undefined
+        const hasTableCount = body.tableCount !== undefined
+        const hasLoyalty = body.loyaltyConfig !== undefined
+
+        if (!hasGeofence && !hasTableCount && !hasLoyalty) {
+          return errorResponse(
+            'Indicá al menos un campo para actualizar (requireGeofence, tableCount o loyaltyConfig).'
+          )
+        }
+
+        let nextRequireGeofence = currentSettings.requireGeofence
+        if (hasGeofence) {
+          if (typeof body.requireGeofence !== 'boolean') {
+            return errorResponse('Indicá requireGeofence como booleano válido.')
+          }
+          nextRequireGeofence = body.requireGeofence
+        }
+
+        let nextTableCount = currentSettings.tableCount
+        if (hasTableCount) {
+          if (
+            typeof body.tableCount !== 'number' ||
+            !Number.isInteger(body.tableCount) ||
+            body.tableCount < MIN_TABLE_COUNT ||
+            body.tableCount > MAX_TABLE_COUNT
+          ) {
+            return errorResponse(
+              `La cantidad de mesas debe ser un entero entre ${MIN_TABLE_COUNT} y ${MAX_TABLE_COUNT}.`
+            )
+          }
+          nextTableCount = body.tableCount
+
+          if (nextTableCount < currentSettings.tableCount) {
+            const [busyTablesRes, openOrdersRes] = await env.DB.batch([
+              env.DB.prepare(
+                `SELECT table_number FROM tables_state
+                 WHERE tenant_id = ? AND table_number > ? AND status != 'free'
+                 ORDER BY table_number ASC`
+              ).bind(tenantId, nextTableCount),
+              env.DB.prepare(
+                `SELECT DISTINCT table_number FROM orders
+                 WHERE tenant_id = ? AND table_number > ? AND is_closed = 0
+                 ORDER BY table_number ASC`
+              ).bind(tenantId, nextTableCount),
+            ])
+
+            const occupiedSet = new Set<number>()
+            for (const row of (busyTablesRes?.results ?? []) as { table_number: number }[]) {
+              occupiedSet.add(Number(row.table_number))
+            }
+            for (const row of (openOrdersRes?.results ?? []) as { table_number: number }[]) {
+              occupiedSet.add(Number(row.table_number))
+            }
+
+            if (occupiedSet.size > 0) {
+              const occupiedTables = Array.from(occupiedSet).sort((a, b) => a - b)
+              return jsonResponse(
+                {
+                  ok: false,
+                  code: 'TABLES_OCCUPIED',
+                  occupiedTables,
+                  error:
+                    'No podés reducir a ' +
+                    nextTableCount +
+                    ' mesas porque las mesas ' +
+                    occupiedTables.join(', ') +
+                    ' tienen actividad o pedidos abiertos.',
+                },
+                409
+              )
+            }
+          }
+        }
+
+        let nextLoyaltyConfig = currentSettings.loyaltyConfig
+        if (hasLoyalty) {
+          const loyaltyCheck = validateLoyaltyConfigPayload(body.loyaltyConfig)
+          if (!loyaltyCheck.ok) {
+            return errorResponse(loyaltyCheck.error)
+          }
+          nextLoyaltyConfig = loyaltyCheck.value
         }
 
         const now = new Date().toISOString()
-        await env.DB.prepare(
-          `UPDATE tenant_settings
-           SET require_geofence = ?, updated_at = ?
-           WHERE tenant_id = ?`
-        )
-          .bind(body.requireGeofence ? 1 : 0, now, tenantId)
-          .run()
+        const updateStatements: D1PreparedStatement[] = [
+          env.DB.prepare(
+            `UPDATE tenant_settings
+             SET require_geofence = ?,
+                 table_count = ?,
+                 ars_per_point = ?,
+                 welcome_bonus_points = ?,
+                 rewards_json = ?,
+                 updated_at = ?
+             WHERE tenant_id = ?`
+          ).bind(
+            nextRequireGeofence ? 1 : 0,
+            nextTableCount,
+            nextLoyaltyConfig.arsPerPoint,
+            nextLoyaltyConfig.welcomeBonusPoints,
+            JSON.stringify(nextLoyaltyConfig.rewards),
+            now,
+            tenantId
+          ),
+        ]
+
+        if (hasTableCount) {
+          for (let tableNum = 1; tableNum <= nextTableCount; tableNum++) {
+            updateStatements.push(
+              env.DB.prepare(
+                `INSERT OR IGNORE INTO tables_state
+                  (tenant_id, table_number, status, payment_method, waiter_called_at, bill_requested_at, updated_at)
+                 VALUES (?, ?, 'free', NULL, NULL, NULL, ?)`
+              ).bind(tenantId, tableNum, now)
+            )
+          }
+          updateStatements.push(
+            env.DB.prepare(
+              `DELETE FROM tables_state
+               WHERE tenant_id = ? AND table_number > ? AND status = 'free'`
+            ).bind(tenantId, nextTableCount)
+          )
+        }
+
+        await env.DB.batch(updateStatements)
 
         const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
         return jsonResponse({
@@ -2612,6 +3274,19 @@ export default {
           return errorResponse('El PIN del mozo debe tener exactamente 4 dígitos numéricos.')
         }
 
+        const settingsRow = await ensureTenantCatalogAndSettings(env.DB, tenant, env)
+        const pinMatchesAdmin = await verifyPasswordPbkdf2(
+          cleanPin,
+          settingsRow.admin_salt,
+          settingsRow.admin_password_hash
+        )
+        if (pinMatchesAdmin) {
+          return errorResponse(
+            'El PIN del mozo no puede coincidir con la contraseña de gestión del local.',
+            400
+          )
+        }
+
         const pinHash = await hashWaiterPin(tenantId, cleanPin)
         const existingPin = await env.DB.prepare(
           'SELECT id FROM waiters WHERE tenant_id = ? AND pin_hash = ? LIMIT 1'
@@ -2640,20 +3315,25 @@ export default {
         return jsonResponse({ ok: true, waiter: created, waiters }, 201)
       }
 
-      // PATCH / DELETE /api/:tenantId/waiters/:waiterId (Solo Admin Bearer)
+      // PATCH / PUT / DELETE /api/:tenantId/waiters/:waiterId (Solo Admin Bearer)
       if (
         resource === 'waiters' &&
         segments.length === 4 &&
         segments[3] !== 'auth' &&
-        (request.method === 'PATCH' || request.method === 'DELETE')
+        (request.method === 'PATCH' || request.method === 'PUT' || request.method === 'DELETE')
       ) {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
         const waiterId = decodeURIComponent(segments[3])
         const body =
-          request.method === 'PATCH'
-            ? await readJsonBody<{ active?: unknown; action?: string; name?: unknown }>(request)
+          request.method === 'PATCH' || request.method === 'PUT'
+            ? await readJsonBody<{
+                active?: unknown
+                action?: string
+                name?: unknown
+                pin?: unknown
+              }>(request)
             : null
 
         if (request.method === 'DELETE' || body?.action === 'delete') {
@@ -2671,33 +3351,97 @@ export default {
           return jsonResponse({ ok: true, deletedId: waiterId, waiters })
         }
 
+        if (!body || typeof body !== 'object') {
+          return errorResponse('Datos de actualización de mozo inválidos.')
+        }
+
+        const hasName = body.name !== undefined
+        const hasPin =
+          body.pin !== undefined &&
+          body.pin !== null &&
+          !(typeof body.pin === 'string' && body.pin.trim() === '')
+        const hasActive = body.active !== undefined
+
+        if (!hasName && !hasPin && !hasActive) {
+          return errorResponse(
+            'Indicá al menos un campo para actualizar (name, pin o active).'
+          )
+        }
+
         const existing = await env.DB.prepare(
-          'SELECT id, name, active FROM waiters WHERE id = ? AND tenant_id = ? LIMIT 1'
+          'SELECT id, name, pin_hash, active FROM waiters WHERE id = ? AND tenant_id = ? LIMIT 1'
         )
           .bind(waiterId, tenantId)
-          .first<{ id: string; name: string; active: number }>()
+          .first<{ id: string; name: string; pin_hash: string; active: number }>()
 
         if (!existing) {
           return errorResponse('Mozo no encontrado en este comercio.', 404)
         }
 
-        const nextActive =
-          typeof body?.active === 'boolean'
-            ? body.active
-              ? 1
-              : 0
-            : Number(existing.active) === 1
-              ? 0
-              : 1
-        const nextName =
-          typeof body?.name === 'string' && body.name.trim().length >= 2
-            ? body.name.trim().slice(0, 60)
-            : existing.name
+        let nextName = existing.name
+        if (hasName) {
+          if (typeof body.name !== 'string') {
+            return errorResponse('El nombre del mozo debe ser texto válido.')
+          }
+          const trimmedName = body.name.trim()
+          if (trimmedName.length < 2 || trimmedName.length > 40) {
+            return errorResponse('El nombre del mozo debe tener entre 2 y 40 caracteres.')
+          }
+          nextName = trimmedName
+        }
+
+        let nextPinHash = existing.pin_hash
+        if (hasPin) {
+          if (typeof body.pin !== 'string') {
+            return errorResponse('El PIN del mozo debe tener exactamente 4 dígitos numéricos.')
+          }
+          const cleanPin = body.pin.trim()
+          if (!WAITER_PIN_REGEX.test(cleanPin)) {
+            return errorResponse('El PIN del mozo debe tener exactamente 4 dígitos numéricos.')
+          }
+
+          const settingsRow = await ensureTenantCatalogAndSettings(env.DB, tenant, env)
+          const matchesAdmin = await verifyPasswordPbkdf2(
+            cleanPin,
+            settingsRow.admin_salt,
+            settingsRow.admin_password_hash
+          )
+          if (matchesAdmin) {
+            return errorResponse(
+              'El PIN del mozo no puede coincidir con la contraseña de gestión del local.',
+              400
+            )
+          }
+
+          const candidatePinHash = await hashWaiterPin(tenantId, cleanPin)
+          const duplicateWaiter = await env.DB.prepare(
+            'SELECT id FROM waiters WHERE tenant_id = ? AND pin_hash = ? AND id != ? LIMIT 1'
+          )
+            .bind(tenantId, candidatePinHash, waiterId)
+            .first<{ id: string }>()
+
+          if (duplicateWaiter) {
+            return errorResponse(
+              'Ya existe otro mozo usando ese PIN en este local.',
+              409
+            )
+          }
+
+          nextPinHash = candidatePinHash
+        }
+
+        let nextActive = Number(existing.active)
+        if (hasActive) {
+          if (typeof body.active !== 'boolean') {
+            return errorResponse('Indicá active como booleano válido.')
+          }
+          nextActive = body.active ? 1 : 0
+        }
 
         await env.DB.prepare(
-          'UPDATE waiters SET active = ?, name = ? WHERE id = ? AND tenant_id = ?'
+          'UPDATE waiters SET name = ?, pin_hash = ?, active = ? WHERE id = ? AND tenant_id = ?'
         )
-          .bind(nextActive, nextName, waiterId, tenantId)
+          .bind(nextName, nextPinHash, nextActive, waiterId, tenantId)
           .run()
 
         const waiters = await loadTenantWaitersWithMetrics(env.DB, tenantId)
@@ -2718,9 +3462,10 @@ export default {
         return jsonResponse(state)
       }
 
-      // POST /api/:tenantId/orders (Catálogo y stock D1 + geofencing Haversine + anti-duplicado < 3s + puntos)
+      // POST /api/:tenantId/orders (Catálogo y stock D1 + geofencing Haversine + anti-duplicado < 3s + puntos D1)
       if (resource === 'orders' && segments.length === 3 && request.method === 'POST') {
         const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
         const body = await readJsonBody<{
           tableNumber?: unknown
           items?: unknown
@@ -2734,10 +3479,10 @@ export default {
           return errorResponse('Cuerpo del pedido inválido.')
         }
 
-        const tableNumber = parseTableNumber(body.tableNumber, tenant.tableCount)
+        const tableNumber = parseTableNumber(body.tableNumber, publicSettings.tableCount)
         if (tableNumber === null) {
           return errorResponse(
-            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+            `Número de mesa inválido. Debe estar entre 1 y ${publicSettings.tableCount}.`
           )
         }
 
@@ -2898,7 +3643,7 @@ export default {
         let updatedMember: ClubMember | undefined
 
         if (matchedMemberRow && priced.total > 0) {
-          const arsPerPoint = Math.max(1, Math.round(tenant.loyaltyConfig.arsPerPoint))
+          const arsPerPoint = Math.max(1, Math.round(publicSettings.loyaltyConfig.arsPerPoint))
           pointsEarned = priced.total >= arsPerPoint ? Math.floor(priced.total / arsPerPoint) : 0
           batchStatements.push(
             env.DB.prepare(
@@ -3026,10 +3771,11 @@ export default {
         request.method === 'POST'
       ) {
         const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
-        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const tableNumber = parseTableNumber(segments[3], publicSettings.tableCount)
         if (tableNumber === null) {
           return errorResponse(
-            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+            `Número de mesa inválido. Debe estar entre 1 y ${publicSettings.tableCount}.`
           )
         }
 
@@ -3048,10 +3794,11 @@ export default {
         request.method === 'POST'
       ) {
         const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
-        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const tableNumber = parseTableNumber(segments[3], publicSettings.tableCount)
         if (tableNumber === null) {
           return errorResponse(
-            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+            `Número de mesa inválido. Debe estar entre 1 y ${publicSettings.tableCount}.`
           )
         }
 
@@ -3075,10 +3822,11 @@ export default {
         request.method === 'POST'
       ) {
         const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
-        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const tableNumber = parseTableNumber(segments[3], publicSettings.tableCount)
         if (tableNumber === null) {
           return errorResponse(
-            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+            `Número de mesa inválido. Debe estar entre 1 y ${publicSettings.tableCount}.`
           )
         }
 
@@ -3116,11 +3864,12 @@ export default {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenant, env)
-        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const tableNumber = parseTableNumber(segments[3], publicSettings.tableCount)
         if (tableNumber === null) {
           return errorResponse(
-            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+            `Número de mesa inválido. Debe estar entre 1 y ${publicSettings.tableCount}.`
           )
         }
 
@@ -3142,11 +3891,12 @@ export default {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
-        await ensureTenantInitialized(env.DB, tenant, env)
-        const tableNumber = parseTableNumber(segments[3], tenant.tableCount)
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const tableNumber = parseTableNumber(segments[3], publicSettings.tableCount)
         if (tableNumber === null) {
           return errorResponse(
-            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+            `Número de mesa inválido. Debe estar entre 1 y ${publicSettings.tableCount}.`
           )
         }
 
@@ -3361,130 +4111,30 @@ export default {
         }
 
         const emailHtml = buildOtpEmailHtml(tenant, cleanName, code)
-        const appsScriptUrl =
-          typeof env.APPS_SCRIPT_MAIL_URL === 'string' ? env.APPS_SCRIPT_MAIL_URL.trim() : ''
-        const appsScriptSecret =
-          typeof env.APPS_SCRIPT_MAIL_SECRET === 'string'
-            ? env.APPS_SCRIPT_MAIL_SECRET.trim()
-            : ''
+        const sendResult = await sendTransactionalEmail(env, tenant, {
+          to: normalizedEmail,
+          subject: `Tu código de acceso · ${tenant.name}`,
+          resendSubject: `Tu código de acceso a ${tenant.club.name}: ${code}`,
+          html: emailHtml,
+          senderName: `${tenant.name} · Club`,
+        })
 
-        if (appsScriptUrl && appsScriptSecret) {
-          try {
-            const scriptRes = await fetch(appsScriptUrl, {
-              method: 'POST',
-              redirect: 'follow',
-              headers: {
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                secret: appsScriptSecret,
-                to: normalizedEmail,
-                subject: `Tu código de acceso · ${tenant.name}`,
-                html: emailHtml,
-                senderName: `${tenant.name} · Club`,
-              }),
+        if (sendResult.ok) {
+          console.log(
+            JSON.stringify({
+              event: sendResult.provider === 'apps_script' ? 'apps_script_otp_sent' : 'resend_otp_sent',
+              tenantId,
             })
-
-            let scriptPayload: { ok?: boolean; error?: string } | null = null
-            try {
-              scriptPayload = (await scriptRes.json()) as { ok?: boolean; error?: string }
-            } catch {
-              // Ignorar cuerpo no-JSON
-            }
-
-            if (scriptRes.ok && scriptPayload?.ok === true) {
-              console.log(
-                JSON.stringify({
-                  event: 'apps_script_otp_sent',
-                  tenantId,
-                })
-              )
-              return jsonResponse({
-                ok: true,
-                sent: true,
-                expiresInMinutes: OTP_EXPIRY_MINUTES,
-              })
-            }
-
-            console.log(
-              JSON.stringify({
-                event: 'apps_script_fallback',
-                status: scriptRes.status,
-                reason: String(scriptPayload?.error ?? `http_${scriptRes.status}`).slice(0, 160),
-              })
-            )
-          } catch (scriptErr) {
-            console.log(
-              JSON.stringify({
-                event: 'apps_script_fallback',
-                status: 0,
-                reason: scriptErr instanceof Error ? scriptErr.message : String(scriptErr),
-              })
-            )
-          }
+          )
+          return jsonResponse({
+            ok: true,
+            sent: true,
+            expiresInMinutes: OTP_EXPIRY_MINUTES,
+          })
         }
 
-        const resendKey = typeof env.RESEND_API_KEY === 'string' ? env.RESEND_API_KEY.trim() : ''
-
-        if (resendKey) {
-          try {
-            const resendRes = await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${resendKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                from: `${tenant.name} <onboarding@resend.dev>`,
-                to: [normalizedEmail],
-                subject: `Tu código de acceso a ${tenant.club.name}: ${code}`,
-                html: emailHtml,
-              }),
-            })
-
-            if (resendRes.ok) {
-              console.log(
-                JSON.stringify({
-                  event: 'resend_otp_sent',
-                  tenantId,
-                })
-              )
-              return jsonResponse({
-                ok: true,
-                sent: true,
-                expiresInMinutes: OTP_EXPIRY_MINUTES,
-              })
-            }
-
-            let reason = `http_${resendRes.status}`
-            try {
-              const errPayload = (await resendRes.json()) as { name?: string; message?: string }
-              if (errPayload?.name || errPayload?.message) {
-                reason = `${errPayload.name ?? 'resend_error'}: ${String(errPayload.message ?? '').slice(0, 160)}`
-              }
-            } catch {
-              // Ignorar cuerpo no-JSON
-            }
-
-            console.log(
-              JSON.stringify({
-                event: 'resend_fallback',
-                status: resendRes.status,
-                reason,
-              })
-            )
-
-            return buildOtpFallbackResponse('sandbox_recipient')
-          } catch (fetchErr) {
-            console.log(
-              JSON.stringify({
-                event: 'resend_fallback',
-                status: 0,
-                reason: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
-              })
-            )
-            return buildOtpFallbackResponse('sandbox_recipient')
-          }
+        if (sendResult.provider === 'resend') {
+          return buildOtpFallbackResponse('sandbox_recipient')
         }
 
         console.log(
@@ -3492,13 +4142,13 @@ export default {
             event: 'otp_demo_fallback',
             tenantId,
             demoAllowed: allowOtpDemoFallback,
-            reason: appsScriptUrl && !appsScriptSecret ? 'missing_apps_script_secret' : 'no_mail_provider',
+            reason: sendResult.reason,
           })
         )
         return buildOtpFallbackResponse('no_api_key')
       }
 
-      // POST /api/:tenantId/club/verify-code (Máx 5 intentos fallidos por código + bono welcomeBonusPoints)
+      // POST /api/:tenantId/club/verify-code (Máx 5 intentos fallidos por código + bono welcomeBonusPoints D1)
       if (
         resource === 'club' &&
         segments.length === 4 &&
@@ -3506,6 +4156,7 @@ export default {
         request.method === 'POST'
       ) {
         const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
         const body = await readJsonBody<{ email?: string; code?: string }>(request)
         const normalizedEmail = (body?.email ?? '').trim().toLowerCase()
         const cleanCode = (body?.code ?? '').replace(/\D/g, '').trim()
@@ -3628,7 +4279,10 @@ export default {
           )
         } else {
           const favoriteItem = tenant.menu[0]?.name ?? 'Flat White'
-          const welcomePoints = Math.max(0, Math.round(tenant.loyaltyConfig.welcomeBonusPoints))
+          const welcomePoints = Math.max(
+            0,
+            Math.round(publicSettings.loyaltyConfig.welcomeBonusPoints)
+          )
           statements.push(
             env.DB.prepare(
               `INSERT INTO club_members
@@ -3709,7 +4363,7 @@ export default {
         })
       }
 
-      // POST /api/:tenantId/club/redeem (Canje atómico + geofencing Haversine + bloqueo anti-doble toque)
+      // POST /api/:tenantId/club/redeem (Canje atómico + premios/mesas D1 + geofencing Haversine + bloqueo anti-doble toque)
       if (
         resource === 'club' &&
         segments.length === 4 &&
@@ -3717,6 +4371,7 @@ export default {
         request.method === 'POST'
       ) {
         const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
         const body = await readJsonBody<{
           sessionToken?: string
           rewardId?: string
@@ -3750,15 +4405,15 @@ export default {
         if (geoErr) return geoErr
 
         const rewardId = typeof body?.rewardId === 'string' ? body.rewardId.trim() : ''
-        const reward = tenant.loyaltyConfig.rewards.find((r) => r.id === rewardId)
+        const reward = publicSettings.loyaltyConfig.rewards.find((r) => r.id === rewardId)
         if (!reward || !Number.isInteger(reward.pointsCost) || reward.pointsCost <= 0) {
           return errorResponse('Premio no encontrado en este comercio.')
         }
 
-        const tableNumber = parseTableNumber(body?.tableNumber, tenant.tableCount)
+        const tableNumber = parseTableNumber(body?.tableNumber, publicSettings.tableCount)
         if (tableNumber === null) {
           return errorResponse(
-            `Número de mesa inválido. Debe estar entre 1 y ${tenant.tableCount}.`
+            `Número de mesa inválido. Debe estar entre 1 y ${publicSettings.tableCount}.`
           )
         }
 
@@ -3972,6 +4627,175 @@ export default {
         )
       }
 
+      // POST /api/:tenantId/club/campaign-email (Solo Admin Bearer — envío real de recuperación +30 días)
+      if (
+        resource === 'club' &&
+        segments.length === 4 &&
+        segments[3] === 'campaign-email' &&
+        request.method === 'POST'
+      ) {
+        const authErr = await requireAdminAuth(request, env, tenant)
+        if (authErr) return authErr
+
+        await ensureTenantInitialized(env.DB, tenant, env)
+        const body = await readJsonBody<{
+          subject?: unknown
+          message?: unknown
+          memberIds?: unknown
+        }>(request)
+
+        if (!body || typeof body !== 'object') {
+          return errorResponse('Datos de la campaña inválidos.')
+        }
+
+        const subject = typeof body.subject === 'string' ? body.subject.trim() : ''
+        const message = typeof body.message === 'string' ? body.message.trim() : ''
+
+        if (subject.length < 3 || subject.length > 140) {
+          return errorResponse('El asunto debe tener entre 3 y 140 caracteres.')
+        }
+        if (message.length < 10 || message.length > 3000) {
+          return errorResponse('El mensaje debe tener entre 10 y 3.000 caracteres.')
+        }
+
+        let requestedMemberIds: Set<string> | null = null
+        if (body.memberIds !== undefined) {
+          if (!Array.isArray(body.memberIds)) {
+            return errorResponse('memberIds debe ser una lista de identificadores de socios.')
+          }
+          const cleanIds = body.memberIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+          if (cleanIds.length > 0) {
+            requestedMemberIds = new Set(cleanIds)
+          }
+        }
+
+        const membersRes = await env.DB.prepare(
+          'SELECT * FROM club_members WHERE tenant_id = ? ORDER BY last_visit_at ASC'
+        )
+          .bind(tenantId)
+          .all<ClubMemberRow>()
+
+        const allMembers = (membersRes.results ?? []).map(mapClubMemberRow)
+        const inactiveMembers = allMembers.filter(
+          (m) => m.daysSinceLastVisit >= CAMPAIGN_INACTIVE_DAYS
+        )
+        const allEligible = inactiveMembers.filter(
+          (m) =>
+            Boolean(m.verified) &&
+            typeof m.email === 'string' &&
+            EMAIL_REGEX.test(m.email.trim().toLowerCase())
+        )
+        const skippedCount = inactiveMembers.length - allEligible.length
+
+        const eligible = (
+          requestedMemberIds
+            ? allEligible.filter((m) => requestedMemberIds.has(m.id))
+            : allEligible
+        ).slice(0, CAMPAIGN_MAX_RECIPIENTS)
+
+        if (eligible.length === 0) {
+          return jsonResponse({
+            ok: true,
+            sentCount: 0,
+            failedCount: 0,
+            skippedCount,
+            totalEligible: 0,
+            results: [],
+            error: 'No hay socios inactivos (+30 días) con email verificado para enviar.',
+          })
+        }
+
+        const mailCfg = getMailProviderConfig(env)
+        if (!mailCfg.hasAnyProvider) {
+          return jsonResponse(
+            {
+              ok: false,
+              sentCount: 0,
+              failedCount: eligible.length,
+              skippedCount,
+              totalEligible: eligible.length,
+              provider: 'none' as const,
+              error:
+                'El servicio de correo (APPS_SCRIPT_MAIL_URL / APPS_SCRIPT_MAIL_SECRET) no está configurado en este entorno.',
+            },
+            503
+          )
+        }
+
+        const results: ClubCampaignRecipientResult[] = []
+        let sentCount = 0
+        let failedCount = 0
+        let providerUsed: 'apps_script' | 'resend' | 'none' = mailCfg.hasAppsScript
+          ? 'apps_script'
+          : 'resend'
+
+        for (const member of eligible) {
+          const recipientEmail = (member.email ?? '').trim().toLowerCase()
+          const personalizedSubject = personalizeCampaignTemplate(subject, tenant, member)
+          const personalizedMessage = personalizeCampaignTemplate(message, tenant, member)
+          const html = buildCampaignEmailHtml(
+            tenant,
+            member,
+            personalizedSubject,
+            personalizedMessage
+          )
+
+          const dispatch = await sendTransactionalEmail(env, tenant, {
+            to: recipientEmail,
+            subject: personalizedSubject,
+            html,
+            senderName: `${tenant.name} · ${tenant.club.name}`,
+          })
+
+          providerUsed = dispatch.provider
+          if (dispatch.ok) {
+            sentCount += 1
+            results.push({
+              memberId: member.id,
+              name: member.name,
+              email: recipientEmail,
+              status: 'sent',
+            })
+          } else {
+            failedCount += 1
+            results.push({
+              memberId: member.id,
+              name: member.name,
+              email: recipientEmail,
+              status: 'failed',
+              error: dispatch.reason,
+            })
+          }
+        }
+
+        console.log(
+          JSON.stringify({
+            event: 'club_campaign_email_finished',
+            tenantId,
+            provider: providerUsed,
+            sentCount,
+            failedCount,
+            skippedCount,
+            totalEligible: eligible.length,
+          })
+        )
+
+        return jsonResponse({
+          ok: sentCount > 0,
+          sentCount,
+          failedCount,
+          skippedCount,
+          totalEligible: eligible.length,
+          results,
+          provider: providerUsed,
+          ...(sentCount === 0 && failedCount > 0
+            ? { error: 'No se pudo entregar ningún correo de la campaña.' }
+            : {}),
+        })
+      }
+
       // GET /api/:tenantId/club/members (Solo Admin Bearer)
       if (
         resource === 'club' &&
@@ -4126,7 +4950,11 @@ export default {
         const alertId = `alert_${crypto.randomUUID()}`
         const alertMsg = `${cleanName} se sumó a ${tenant.club.name}`
         const favoriteItem = tenant.menu[0]?.name ?? 'Flat White'
-        const welcomePoints = Math.max(0, Math.round(tenant.loyaltyConfig.welcomeBonusPoints))
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        const welcomePoints = Math.max(
+          0,
+          Math.round(publicSettings.loyaltyConfig.welcomeBonusPoints)
+        )
 
         await env.DB.batch([
           env.DB.prepare(
@@ -4173,11 +5001,13 @@ export default {
         const staffAuth = await resolveStaffAuth(request, env, tenant)
         if (!staffAuth.ok) return staffAuth.response
 
+        const settingsRow = await ensureTenantInitialized(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
         const body = await readJsonBody<{ tableNumber?: unknown; alertId?: unknown }>(request)
         const waiterName = staffAuth.role === 'waiter' ? staffAuth.waiter.name : null
         const tableNumber =
           body?.tableNumber !== undefined
-            ? parseTableNumber(body.tableNumber, tenant.tableCount)
+            ? parseTableNumber(body.tableNumber, publicSettings.tableCount)
             : null
         const alertId =
           typeof body?.alertId === 'string' && body.alertId.trim().length > 0
@@ -4253,7 +5083,9 @@ export default {
         const authErr = await requireAdminAuth(request, env, tenant)
         if (authErr) return authErr
 
-        await seedTenantDemo(env.DB, tenant)
+        const settingsRow = await ensureTenantCatalogAndSettings(env.DB, tenant, env)
+        const publicSettings = parseTenantPublicSettings(settingsRow, tenant)
+        await seedTenantDemo(env.DB, tenant, publicSettings.tableCount)
         const state = await loadTenantState(env.DB, tenant, env, { includeClubMembers: true })
         return jsonResponse({ ok: true, state })
       }

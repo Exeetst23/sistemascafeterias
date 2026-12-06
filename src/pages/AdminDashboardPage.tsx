@@ -1,28 +1,28 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { useParams } from 'react-router-dom'
 import {
+  AlertCircle,
   BarChart3,
   BellRing,
   Check,
   CheckCircle2,
   ChefHat,
   Clock,
-  ExternalLink,
   Gift,
   KeyRound,
   LayoutGrid,
   Loader2,
   Lock,
-  MapPin,
-  MapPinOff,
+  Minus,
+  Plus,
   QrCode,
   Receipt,
-  RotateCcw,
   Sparkles,
   Users,
   UtensilsCrossed,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react'
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from 'motion/react'
 import { TenantLogo } from '@/components/TenantLogo'
@@ -40,7 +40,7 @@ import { Card } from '@/components/ui/card'
 import { resolveTenant } from '@/config/tenants'
 import { useTenantRealtime } from '@/hooks/useTenantRealtime'
 import { playSoftChime } from '@/lib/sound'
-import { cn, formatARS, formatClock, formatTimeAgo } from '@/lib/utils'
+import { cn, formatARS, formatClock } from '@/lib/utils'
 import { realtimeStore } from '@/services/realtimeStore'
 import type {
   LiveAlert,
@@ -95,25 +95,29 @@ const ORDER_STATUS_META: Record<
     next?: OrderStatus
     nextLabel?: string
     variant: 'default' | 'waiter' | 'accent' | 'free'
+    actionVariant?: 'default' | 'secondary' | 'accent'
   }
 > = {
   new: {
     label: 'Nuevo',
     next: 'preparing',
-    nextLabel: 'En preparación',
+    nextLabel: 'Aceptar y preparar',
     variant: 'default',
+    actionVariant: 'default',
   },
   preparing: {
     label: 'En preparación',
     next: 'ready',
-    nextLabel: 'Listo en barra',
+    nextLabel: 'Marcar listo',
     variant: 'waiter',
+    actionVariant: 'secondary',
   },
   ready: {
     label: 'Listo en barra',
     next: 'delivered',
-    nextLabel: 'Marcar entregado',
+    nextLabel: 'Entregado',
     variant: 'accent',
+    actionVariant: 'accent',
   },
   delivered: {
     label: 'Entregado',
@@ -139,6 +143,19 @@ function toLocalDateKey(date: Date): string {
   return `${y}-${m}-${d}`
 }
 
+function formatElapsed(isoDate: string, nowMs: number): string {
+  const parsed = new Date(isoDate).getTime()
+  if (Number.isNaN(parsed)) return 'Recién'
+  const mins = Math.max(0, Math.floor((nowMs - parsed) / 60_000))
+  if (mins < 1) return 'Recién'
+  if (mins === 1) return 'hace 1 min'
+  if (mins < 60) return `hace ${mins} min`
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  if (remMins === 0) return hours === 1 ? 'hace 1 h' : `hace ${hours} h`
+  return `hace ${hours} h ${remMins} min`
+}
+
 export function AdminDashboardPage() {
   const { tenantId } = useParams()
   const resolvedTenant = resolveTenant(tenantId)
@@ -154,9 +171,12 @@ export function AdminDashboardPage() {
   const [waiterToast, setWaiterToast] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<AdminTab>('salon')
   const [qrTableNumber, setQrTableNumber] = useState<number | null>(null)
-  const [orderFilter, setOrderFilter] = useState<'active' | 'all'>('all')
+  const [orderFilter, setOrderFilter] = useState<'pending' | 'history'>('pending')
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const [togglingGeofence, setTogglingGeofence] = useState(false)
+  const [updatingTables, setUpdatingTables] = useState(false)
+  const [tableCountError, setTableCountError] = useState<string | null>(null)
+  const [advancingOrderIds, setAdvancingOrderIds] = useState<Record<string, boolean>>({})
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const [waiters, setWaiters] = useState<WaiterProfile[]>([])
 
   const adminToken =
@@ -172,6 +192,7 @@ export function AdminDashboardPage() {
     setLiveBanner(null)
     setQrTableNumber(null)
     setChangePasswordOpen(false)
+    setTableCountError(null)
     setWaiters([])
   }, [resolvedTenant.id])
 
@@ -258,6 +279,12 @@ export function AdminDashboardPage() {
   }, [waiterToast])
 
   useEffect(() => {
+    if (!adminToken) return
+    const timer = window.setInterval(() => setNowTick(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [adminToken])
+
+  useEffect(() => {
     document.title = adminToken
       ? `${tenant.name} · Panel de Gestión`
       : `${tenant.name} · Acceso a Gestión`
@@ -288,9 +315,6 @@ export function AdminDashboardPage() {
   const urgentTablesCount = tablesList.filter(
     (t) => t.status === 'calling_waiter' || t.status === 'requesting_bill'
   ).length
-  const pendingOrdersCount = state.orders.filter(
-    (o) => !o.isClosed && o.status !== 'delivered'
-  ).length
   const totalRevenue = liveShiftOrders.reduce((sum, o) => sum + o.total, 0)
   const dormantClubCount = state.clubMembers.filter(
     (m) => m.daysSinceLastVisit >= 30
@@ -305,24 +329,40 @@ export function AdminDashboardPage() {
     [menuItems]
   )
 
-  const requireGeofence = Boolean(state.settings?.requireGeofence)
-  const geofenceRadius = state.settings?.location?.radiusMeters ?? 150
+  const tableCount = state.settings?.tableCount ?? tenant.tableCount
 
-  const visibleOrders = useMemo(() => {
-    const filtered =
-      orderFilter === 'active'
-        ? state.orders.filter((o) => !o.isClosed && o.status !== 'delivered')
-        : liveShiftOrders
+  const effectiveTenant = useMemo(
+    () => ({
+      ...tenant,
+      tableCount,
+      menu: menuItems,
+      loyaltyConfig: state.settings?.loyaltyConfig ?? tenant.loyaltyConfig,
+    }),
+    [tenant, tableCount, menuItems, state.settings?.loyaltyConfig]
+  )
 
-    return [...filtered].sort((a, b) => {
-      const closedDiff = Number(Boolean(a.isClosed)) - Number(Boolean(b.isClosed))
-      if (closedDiff !== 0) return closedDiff
-      const priorityDiff =
-        ORDER_STATUS_PRIORITY[a.status] - ORDER_STATUS_PRIORITY[b.status]
-      if (priorityDiff !== 0) return priorityDiff
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    })
-  }, [state.orders, liveShiftOrders, orderFilter])
+  const pendingOrders = useMemo(() => {
+    return state.orders
+      .filter((o) => !o.isClosed && o.status !== 'delivered')
+      .sort((a, b) => {
+        const priorityDiff =
+          ORDER_STATUS_PRIORITY[a.status] - ORDER_STATUS_PRIORITY[b.status]
+        if (priorityDiff !== 0) return priorityDiff
+        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+      })
+  }, [state.orders])
+
+  const historyOrders = useMemo(() => {
+    return liveShiftOrders
+      .filter((o) => o.isClosed || o.status === 'delivered')
+      .sort(
+        (a, b) =>
+          new Date(b.updatedAt || b.createdAt).getTime() -
+          new Date(a.updatedAt || a.createdAt).getTime()
+      )
+  }, [liveShiftOrders])
+
+  const pendingOrdersCount = pendingOrders.length
 
   const handleToggleSound = () => {
     const next = !soundEnabled
@@ -330,27 +370,54 @@ export function AdminDashboardPage() {
     if (next) playSoftChime('order')
   }
 
-  const handleToggleGeofence = async () => {
-    if (togglingGeofence) return
-    setTogglingGeofence(true)
-    const nextValue = !requireGeofence
+  const handleChangeTableCount = async (delta: -1 | 1) => {
+    if (updatingTables) return
+    const nextCount = Math.max(1, Math.min(60, tableCount + delta))
+    if (nextCount === tableCount) return
+
+    setUpdatingTables(true)
+    setTableCountError(null)
     try {
       const res = await realtimeStore.updateTenantSettings(tenant.id, {
-        requireGeofence: nextValue,
+        tableCount: nextCount,
       })
       if (res.ok) {
+        const finalCount = res.settings?.tableCount ?? nextCount
         setWaiterToast(
-          nextValue
-            ? `Geocerca GPS (${geofenceRadius}m) activada: solo pedidos dentro del local.`
-            : 'Modo Demo activo: pedidos sin restricción de ubicación GPS.'
+          `Salón actualizado a ${finalCount} ${finalCount === 1 ? 'mesa' : 'mesas'}`
         )
       } else {
-        setWaiterToast(res.error || 'No se pudo actualizar la configuración de geocerca.')
+        const fallbackMessage =
+          res.code === 'TABLES_OCCUPIED'
+            ? res.occupiedTables && res.occupiedTables.length > 0
+              ? `No podés reducir a ${nextCount} mesas porque las mesas ${res.occupiedTables.join(', ')} tienen actividad o pedidos abiertos.`
+              : `No podés reducir a ${nextCount} mesas porque hay mesas ocupadas o con pedidos abiertos.`
+            : 'No se pudo actualizar la cantidad de mesas del salón.'
+        setTableCountError(res.error || fallbackMessage)
       }
     } catch {
-      setWaiterToast('Sin conexión al cambiar la geocerca GPS.')
+      setTableCountError('Sin conexión con el servidor al actualizar las mesas del salón.')
     } finally {
-      setTogglingGeofence(false)
+      setUpdatingTables(false)
+    }
+  }
+
+  const handleAdvanceOrder = async (orderId: string, nextStatus: OrderStatus) => {
+    if (advancingOrderIds[orderId]) return
+    setAdvancingOrderIds((prev) => ({ ...prev, [orderId]: true }))
+    try {
+      const ok = await realtimeStore.updateOrderStatus(tenant.id, orderId, nextStatus)
+      if (!ok) {
+        setWaiterToast('No se pudo actualizar el estado de la comanda.')
+      }
+    } catch {
+      setWaiterToast('Sin conexión al actualizar el estado de la comanda.')
+    } finally {
+      setAdvancingOrderIds((prev) => {
+        const next = { ...prev }
+        delete next[orderId]
+        return next
+      })
     }
   }
 
@@ -409,41 +476,27 @@ export function AdminDashboardPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-            {/* Interruptor rápido Geocerca GPS / Modo Demo */}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={requireGeofence}
-              data-testid="geofence-toggle"
-              disabled={togglingGeofence}
-              onClick={() => void handleToggleGeofence()}
-              title={
-                requireGeofence
-                  ? `Geocerca GPS activa (${geofenceRadius}m): exige ubicación dentro del local`
-                  : `Modo Demo: permite pedidos sin validar radio GPS (${geofenceRadius}m)`
-              }
-              className={cn(
-                'inline-flex min-h-11 items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 text-xs font-semibold transition-colors cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60',
-                requireGeofence
-                  ? 'border-status-free/45 bg-free-soft text-status-free hover:border-status-free/70'
-                  : 'border-status-waiter/55 bg-waiter-soft text-foreground hover:border-status-waiter'
-              )}
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="toggle-sound-button"
+              onClick={handleToggleSound}
+              title="Activar o silenciar alertas sonoras"
+              aria-label={soundEnabled ? 'Silenciar alertas sonoras' : 'Activar alertas sonoras'}
+              className="min-h-11"
             >
-              {togglingGeofence ? (
-                <Loader2 className="size-3.5 animate-spin shrink-0" />
-              ) : requireGeofence ? (
-                <MapPin className="size-3.5 shrink-0" />
+              {soundEnabled ? (
+                <>
+                  <Volume2 className="size-4 text-primary" />
+                  <span className="hidden sm:inline">Sonido activo</span>
+                </>
               ) : (
-                <MapPinOff className="size-3.5 text-status-waiter shrink-0" />
+                <>
+                  <VolumeX className="size-4 text-muted-foreground" />
+                  <span className="hidden sm:inline">Silenciado</span>
+                </>
               )}
-              <span className="sm:hidden">
-                {requireGeofence ? `GPS ${geofenceRadius}m` : 'GPS: Demo'}
-              </span>
-              <span className="hidden sm:inline whitespace-nowrap">
-                Geocerca GPS ({geofenceRadius}m):{' '}
-                <strong>{requireGeofence ? 'Activa' : 'Modo Demo'}</strong>
-              </span>
-            </button>
+            </Button>
 
             <Button
               variant="outline"
@@ -455,43 +508,7 @@ export function AdminDashboardPage() {
               className="min-h-11"
             >
               <KeyRound className="size-4 text-secondary" />
-              <span className="hidden xl:inline">Contraseña</span>
-            </Button>
-
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={handleToggleSound}
-              title="Activar o silenciar alertas sonoras"
-              aria-label={soundEnabled ? 'Silenciar alertas sonoras' : 'Activar alertas sonoras'}
-              className="min-h-11"
-            >
-              {soundEnabled ? (
-                <>
-                  <Volume2 className="size-4 text-primary" />
-                  <span className="hidden 2xl:inline">Sonido activo</span>
-                </>
-              ) : (
-                <>
-                  <VolumeX className="size-4 text-muted-foreground" />
-                  <span className="hidden 2xl:inline">Silenciado</span>
-                </>
-              )}
-            </Button>
-
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                void realtimeStore.resetDemo(tenant.id)
-                setLiveBanner(null)
-              }}
-              title="Restablecer mesas y pedidos de demostración"
-              aria-label="Reiniciar demo"
-              className="min-h-11"
-            >
-              <RotateCcw className="size-4" />
-              <span className="hidden 2xl:inline">Reiniciar demo</span>
+              <span className="hidden sm:inline">Contraseña</span>
             </Button>
 
             <Button
@@ -504,19 +521,8 @@ export function AdminDashboardPage() {
               className="min-h-11"
             >
               <Lock className="size-4 text-muted-foreground" />
-              <span className="hidden lg:inline">Bloquear</span>
+              <span className="hidden sm:inline">Bloquear</span>
             </Button>
-
-            <Link
-              to={`/${tenant.id}?mesa=4`}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 min-h-11 px-3 rounded-md bg-primary text-primary-foreground text-xs font-semibold hover:opacity-92 transition-opacity shrink-0"
-            >
-              <ExternalLink className="size-3.5" />
-              <span className="sm:hidden">Carta</span>
-              <span className="hidden sm:inline">Abrir Carta Mesa 4</span>
-            </Link>
           </div>
         </div>
       </header>
@@ -635,7 +641,7 @@ export function AdminDashboardPage() {
             <p className="text-xs font-medium text-muted-foreground">Mesas activas</p>
             <div className="flex items-baseline justify-between gap-2">
               <p className="text-2xl font-bold tabular-nums text-foreground">
-                {activeTablesCount} / {tenant.tableCount}
+                {activeTablesCount} / {tableCount}
               </p>
               <AnimatePresence initial={false}>
                 {urgentTablesCount > 0 && (
@@ -880,21 +886,97 @@ export function AdminDashboardPage() {
             >
               {/* Mapa de Mesas en Vivo */}
               <section className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="font-editorial text-2xl font-semibold text-foreground">
-                      Mapa de Mesas en Vivo
-                    </h2>
-                    <p className="text-xs text-muted-foreground">
-                      Sincronizado al instante con cada mesa conectada al QR.
-                    </p>
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-editorial text-2xl font-semibold text-foreground">
+                        Mapa de Mesas en Vivo
+                      </h2>
+                      <p className="text-xs text-muted-foreground">
+                        Sincronizado al instante con cada mesa conectada al QR.
+                      </p>
+                    </div>
+
+                    <div
+                      data-testid="table-count-control"
+                      className="inline-flex items-center gap-2.5 rounded-xl border border-border bg-card px-3 py-1.5 shadow-2xs shrink-0"
+                    >
+                      <span className="text-xs font-medium text-muted-foreground whitespace-nowrap">
+                        Mesas del salón
+                      </span>
+                      <div className="inline-flex items-center gap-1 rounded-lg border border-border/75 bg-subtle/70 p-0.5">
+                        <button
+                          type="button"
+                          data-testid="table-count-dec"
+                          disabled={tableCount <= 1 || updatingTables}
+                          onClick={() => void handleChangeTableCount(-1)}
+                          aria-label="Reducir cantidad de mesas"
+                          title="Quitar una mesa"
+                          className="inline-flex size-8 items-center justify-center rounded-md bg-card text-foreground border border-border/70 transition-colors hover:bg-subtle cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <Minus className="size-3.5" />
+                        </button>
+                        <span
+                          data-testid="table-count-value"
+                          className="min-w-8 text-center text-sm font-bold tabular-nums text-foreground select-none"
+                        >
+                          {tableCount}
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="table-count-inc"
+                          disabled={tableCount >= 60 || updatingTables}
+                          onClick={() => void handleChangeTableCount(1)}
+                          aria-label="Aumentar cantidad de mesas"
+                          title="Agregar una mesa"
+                          className="inline-flex size-8 items-center justify-center rounded-md bg-card text-foreground border border-border/70 transition-colors hover:bg-subtle cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <Plus className="size-3.5" />
+                        </button>
+                      </div>
+                      {updatingTables && (
+                        <Loader2
+                          className="size-3.5 animate-spin text-primary shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
                   </div>
+
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <Badge variant="free">Libre</Badge>
                     <Badge variant="occupied">Ocupada</Badge>
                     <Badge variant="waiter">Llamando mozo</Badge>
                     <Badge variant="bill">Pidiendo cuenta</Badge>
                   </div>
+
+                  <AnimatePresence initial={false}>
+                    {tableCountError && (
+                      <motion.div
+                        key="table-count-error"
+                        data-testid="table-count-error"
+                        role="alert"
+                        initial={{ opacity: 0, y: -6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -6, transition: { duration: 0.14 } }}
+                        transition={{ duration: 0.18 }}
+                        className="rounded-xl border border-status-bill/40 bg-bill-soft px-3.5 py-2.5 flex items-start justify-between gap-2.5 text-xs font-semibold text-status-bill"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                          <span className="leading-snug">{tableCountError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setTableCountError(null)}
+                          aria-label="Cerrar aviso"
+                          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-status-bill/80 hover:bg-card/60 hover:text-status-bill cursor-pointer"
+                        >
+                          <X className="size-3.5" />
+                        </button>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
 
                 <LayoutGroup id="admin-tables">
@@ -999,7 +1081,7 @@ export function AdminDashboardPage() {
                                 ) : (
                                   table.lastEventAt && (
                                     <p className="text-[11px] text-muted-foreground whitespace-nowrap">
-                                      {formatTimeAgo(table.lastEventAt)}
+                                      {formatElapsed(table.lastEventAt, nowTick)}
                                     </p>
                                   )
                                 )}
@@ -1058,7 +1140,7 @@ export function AdminDashboardPage() {
                                 table.lastEventAt &&
                                 table.status !== 'free' && (
                                   <p className="text-[11px] text-muted-foreground">
-                                    {formatTimeAgo(table.lastEventAt)}
+                                    {formatElapsed(table.lastEventAt, nowTick)}
                                   </p>
                                 )
                               )}
@@ -1199,29 +1281,37 @@ export function AdminDashboardPage() {
 
               {/* Comandas en Tiempo Real */}
               <section className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div>
                     <h2 className="font-editorial text-2xl font-semibold text-foreground">
                       Comandas en Tiempo Real
                     </h2>
                     <p className="text-xs text-muted-foreground">
-                      Flujo de barra y cocina: Nuevo → En preparación → Listo en barra → Entregado.
+                      Prioridad de cocina y barra en un toque.
                     </p>
                   </div>
 
                   <LayoutGroup id="admin-order-filter">
-                    <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs shrink-0">
+                    <div
+                      role="tablist"
+                      aria-label="Filtro de comandas"
+                      className="inline-flex max-w-full rounded-lg border border-border bg-card p-0.5 text-xs"
+                    >
                       <button
                         type="button"
-                        onClick={() => setOrderFilter('all')}
+                        role="tab"
+                        data-testid="orders-filter-pending"
+                        aria-selected={orderFilter === 'pending'}
+                        data-active={orderFilter === 'pending' ? 'true' : 'false'}
+                        onClick={() => setOrderFilter('pending')}
                         className={cn(
                           'relative min-h-10 rounded-md px-3 py-1.5 font-semibold cursor-pointer transition-colors select-none',
-                          orderFilter === 'all'
+                          orderFilter === 'pending'
                             ? 'text-primary-foreground'
                             : 'text-muted-foreground hover:text-foreground'
                         )}
                       >
-                        {orderFilter === 'all' && (
+                        {orderFilter === 'pending' && (
                           <motion.div
                             layoutId="adminOrderFilterPill"
                             transition={TAB_SPRING}
@@ -1229,28 +1319,35 @@ export function AdminDashboardPage() {
                             aria-hidden="true"
                           />
                         )}
-                        <span className="relative z-10">Turno ({liveShiftOrders.length})</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setOrderFilter('active')}
-                        className={cn(
-                          'relative min-h-10 rounded-md px-3 py-1.5 font-semibold cursor-pointer transition-colors select-none',
-                          orderFilter === 'active'
-                            ? 'text-primary-foreground'
-                            : 'text-muted-foreground hover:text-foreground'
-                        )}
-                      >
-                        {orderFilter === 'active' && (
-                          <motion.div
-                            layoutId="adminOrderFilterPill"
-                            transition={TAB_SPRING}
-                            className="absolute inset-0 rounded-md bg-primary"
-                            aria-hidden="true"
-                          />
-                        )}
-                        <span className="relative z-10">
+                        <span className="relative z-10 tabular-nums">
                           Pendientes ({pendingOrdersCount})
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="tab"
+                        data-testid="orders-filter-history"
+                        aria-selected={orderFilter === 'history'}
+                        data-active={orderFilter === 'history' ? 'true' : 'false'}
+                        onClick={() => setOrderFilter('history')}
+                        className={cn(
+                          'relative min-h-10 rounded-md px-3 py-1.5 font-semibold cursor-pointer transition-colors select-none',
+                          orderFilter === 'history'
+                            ? 'text-primary-foreground'
+                            : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {orderFilter === 'history' && (
+                          <motion.div
+                            layoutId="adminOrderFilterPill"
+                            transition={TAB_SPRING}
+                            className="absolute inset-0 rounded-md bg-primary"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="relative z-10 tabular-nums">
+                          Historial del turno ({historyOrders.length})
                         </span>
                       </button>
                     </div>
@@ -1260,9 +1357,187 @@ export function AdminDashboardPage() {
                 <LayoutGroup id="admin-orders">
                   <div className="relative flex flex-col gap-3">
                     <AnimatePresence mode="popLayout" initial={false}>
-                      {visibleOrders.length === 0 ? (
+                      {orderFilter === 'pending' ? (
+                        pendingOrders.length === 0 ? (
+                          <motion.div
+                            key="empty-pending-orders"
+                            layout
+                            initial={{ opacity: 0, scale: 0.98 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={{ opacity: 0, scale: 0.98, transition: { duration: 0.14 } }}
+                            transition={{ duration: 0.18 }}
+                          >
+                            <Card className="p-8 text-center space-y-1.5">
+                              <ChefHat className="size-7 mx-auto text-muted-foreground/60" />
+                              <p className="text-sm font-semibold text-foreground">
+                                Sin comandas pendientes
+                              </p>
+                              <p className="text-xs text-muted-foreground">
+                                Cuando una mesa envíe un pedido desde la carta digital, aparece acá al instante.
+                              </p>
+                            </Card>
+                          </motion.div>
+                        ) : (
+                          pendingOrders.map((order) => {
+                            const statusMeta = ORDER_STATUS_META[order.status]
+                            const isAdvancing = Boolean(advancingOrderIds[order.id])
+                            const isClubRedemption =
+                              Boolean(order.isRewardRedemption) ||
+                              order.total === 0 ||
+                              order.items.some((i) => i.name.includes('CANJE CLUB'))
+
+                            return (
+                              <motion.div
+                                key={`pending-${order.id}`}
+                                layout
+                                data-testid={`order-card-${order.id}`}
+                                data-reward-redemption={isClubRedemption ? 'true' : undefined}
+                                initial={{ opacity: 0, y: -12, scale: 0.98 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={{ opacity: 0, scale: 0.96, transition: { duration: 0.15 } }}
+                                transition={{
+                                  layout: LAYOUT_SPRING,
+                                  opacity: { duration: 0.2 },
+                                  y: { duration: 0.22, ease: [0.16, 1, 0.3, 1] },
+                                  scale: { duration: 0.2 },
+                                }}
+                                className={cn(
+                                  'rounded-2xl border bg-card text-card-foreground p-4 space-y-3.5 transition-colors duration-200',
+                                  isClubRedemption
+                                    ? 'border-2 border-accent bg-accent-soft/55 shadow-xs'
+                                    : [
+                                        order.status === 'new' &&
+                                          'border-2 border-primary/50 bg-primary-soft/35 shadow-xs',
+                                        order.status === 'preparing' &&
+                                          'border-status-waiter/55 bg-waiter-soft/25',
+                                        order.status === 'ready' &&
+                                          'border-accent bg-accent-soft/45 shadow-xs',
+                                      ]
+                                )}
+                              >
+                                {/* Cabecera de lectura inmediata (1 segundo) */}
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                      <h3 className="font-editorial text-xl sm:text-2xl font-bold leading-none text-foreground">
+                                        Mesa {order.tableNumber}
+                                      </h3>
+                                      {isClubRedemption && (
+                                        <Badge
+                                          variant="accent"
+                                          data-testid={`order-club-badge-${order.id}`}
+                                          className="border border-accent/70 bg-accent text-accent-foreground font-bold"
+                                        >
+                                          <Gift className="size-3" />
+                                          CANJE CLUB
+                                        </Badge>
+                                      )}
+                                    </div>
+
+                                    <motion.span
+                                      key={order.status}
+                                      initial={{ scale: 0.86, opacity: 0.6 }}
+                                      animate={{ scale: 1, opacity: 1 }}
+                                      transition={{ type: 'spring', stiffness: 520, damping: 26 }}
+                                      className="inline-flex shrink-0"
+                                    >
+                                      <Badge variant={statusMeta.variant} className="font-semibold">
+                                        {statusMeta.label}
+                                      </Badge>
+                                    </motion.span>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                                    <span className="inline-flex items-center gap-1 font-semibold text-foreground/85">
+                                      <Clock className="size-3.5 text-muted-foreground" />
+                                      {formatElapsed(order.createdAt, nowTick)}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="tabular-nums">{formatClock(order.createdAt)}</span>
+                                    {order.customerName && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-medium text-foreground/85 truncate max-w-[180px]">
+                                          {order.customerName}
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Lista de ítems de alto contraste */}
+                                <ul className="space-y-2.5 border-y border-border/80 py-3">
+                                  {order.items.map((item) => (
+                                    <li key={item.cartKey} className="flex items-start gap-2.5">
+                                      <span className="inline-flex min-w-8 shrink-0 items-center justify-center rounded-md bg-primary/12 px-1.5 py-0.5 text-sm font-extrabold tabular-nums text-primary">
+                                        {item.quantity}×
+                                      </span>
+                                      <div className="min-w-0 flex-1 space-y-0.5">
+                                        <p className="text-sm sm:text-[15px] font-semibold leading-snug text-foreground">
+                                          {item.name}
+                                        </p>
+                                        {item.options.length > 0 && (
+                                          <p className="text-xs text-muted-foreground leading-snug">
+                                            {item.options.map((o) => o.optionLabel).join(' · ')}
+                                          </p>
+                                        )}
+                                        {item.notes && (
+                                          <p className="mt-1 inline-block rounded-md border border-status-waiter/45 bg-waiter-soft/75 px-2 py-0.5 text-xs font-semibold text-foreground">
+                                            Nota: “{item.notes}”
+                                          </p>
+                                        )}
+                                      </div>
+                                    </li>
+                                  ))}
+                                </ul>
+
+                                {/* Total sutil + único botón principal de acción */}
+                                <div className="space-y-2.5">
+                                  <div className="flex items-center justify-between gap-2 text-xs">
+                                    <span className="text-muted-foreground font-medium">
+                                      {isClubRedemption ? (
+                                        <span className="font-semibold text-accent-foreground">
+                                          🎁 Premio del Club · Sin cargo
+                                        </span>
+                                      ) : (
+                                        <>
+                                          Total{' '}
+                                          <strong className="text-sm font-bold tabular-nums text-foreground">
+                                            {formatARS(order.total)}
+                                          </strong>
+                                        </>
+                                      )}
+                                    </span>
+                                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                                      {order.id}
+                                    </span>
+                                  </div>
+
+                                  {statusMeta.next && (
+                                    <Button
+                                      size="default"
+                                      data-testid={`order-next-action-${order.id}`}
+                                      variant={statusMeta.actionVariant ?? 'default'}
+                                      disabled={isAdvancing}
+                                      className="w-full min-h-11 text-sm font-bold"
+                                      onClick={() =>
+                                        void handleAdvanceOrder(order.id, statusMeta.next!)
+                                      }
+                                    >
+                                      {isAdvancing && (
+                                        <Loader2 className="size-4 animate-spin shrink-0" />
+                                      )}
+                                      {statusMeta.nextLabel}
+                                    </Button>
+                                  )}
+                                </div>
+                              </motion.div>
+                            )
+                          })
+                        )
+                      ) : historyOrders.length === 0 ? (
                         <motion.div
-                          key="empty-orders"
+                          key="empty-history-orders"
                           layout
                           initial={{ opacity: 0, scale: 0.98 }}
                           animate={{ opacity: 1, scale: 1 }}
@@ -1270,199 +1545,97 @@ export function AdminDashboardPage() {
                           transition={{ duration: 0.18 }}
                         >
                           <Card className="p-8 text-center space-y-1.5">
-                            <ChefHat className="size-7 mx-auto text-muted-foreground/60" />
+                            <CheckCircle2 className="size-7 mx-auto text-muted-foreground/60" />
                             <p className="text-sm font-semibold text-foreground">
-                              Sin comandas pendientes
+                              Todavía no hay comandas entregadas hoy
                             </p>
                             <p className="text-xs text-muted-foreground">
-                              Cuando una mesa envíe un pedido desde la carta digital, aparece acá al instante.
+                              Las comandas marcadas como entregadas aparecerán resumidas acá durante el turno.
                             </p>
                           </Card>
                         </motion.div>
                       ) : (
-                        visibleOrders.map((order) => {
-                          const statusMeta = ORDER_STATUS_META[order.status]
+                        historyOrders.map((order) => {
                           const isClubRedemption =
                             Boolean(order.isRewardRedemption) ||
                             order.total === 0 ||
                             order.items.some((i) => i.name.includes('CANJE CLUB'))
 
+                          const itemsSummary = order.items
+                            .map((item) => `${item.quantity}× ${item.name}`)
+                            .join(' · ')
+
                           return (
                             <motion.div
-                              key={order.id}
+                              key={`history-${order.id}`}
                               layout
                               data-testid={`order-card-${order.id}`}
                               data-reward-redemption={isClubRedemption ? 'true' : undefined}
-                              initial={{ opacity: 0, y: -12, scale: 0.98 }}
+                              initial={{ opacity: 0, y: -8, scale: 0.99 }}
                               animate={{ opacity: 1, y: 0, scale: 1 }}
-                              exit={{ opacity: 0, scale: 0.96, transition: { duration: 0.15 } }}
-                              transition={{
-                                layout: LAYOUT_SPRING,
-                                opacity: { duration: 0.2 },
-                                y: { duration: 0.22, ease: [0.16, 1, 0.3, 1] },
-                                scale: { duration: 0.2 },
-                              }}
+                              exit={{ opacity: 0, scale: 0.97, transition: { duration: 0.14 } }}
+                              transition={{ layout: LAYOUT_SPRING, duration: 0.18 }}
                               className={cn(
-                                'rounded-xl border border-border bg-card text-card-foreground p-4 space-y-3 transition-colors duration-200',
-                                order.isClosed
-                                  ? 'border-border/75 bg-subtle/40 opacity-85'
-                                  : isClubRedemption
-                                    ? order.status === 'delivered'
-                                      ? 'border-accent/65 bg-accent-soft/30'
-                                      : 'border-2 border-accent bg-accent-soft/55 shadow-xs'
-                                    : [
-                                        order.status === 'new' &&
-                                          'border-primary/45 bg-primary-soft/35',
-                                        order.status === 'preparing' &&
-                                          'border-status-waiter/45 bg-waiter-soft/20',
-                                        order.status === 'ready' &&
-                                          'border-accent bg-accent-soft/45 shadow-xs',
-                                        order.status === 'delivered' &&
-                                          'border-border/80 bg-subtle/35',
-                                      ]
+                                'rounded-xl border border-border/80 bg-card/85 px-3.5 py-3 space-y-1.5 transition-colors',
+                                order.isClosed && 'bg-subtle/45 opacity-90',
+                                isClubRedemption && 'border-accent/60 bg-accent-soft/25'
                               )}
                             >
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="space-y-0.5">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="rounded-md bg-primary text-primary-foreground px-2 py-0.5 text-xs font-bold">
-                                      Mesa {order.tableNumber}
-                                    </span>
-                                    {isClubRedemption && (
-                                      <Badge
-                                        variant="accent"
-                                        data-testid={`order-club-badge-${order.id}`}
-                                        className="border border-accent/70 bg-accent text-accent-foreground font-bold"
-                                      >
-                                        <Gift className="size-3" />
-                                        Canje Club · $0
-                                      </Badge>
-                                    )}
-                                    {order.isClosed && (
-                                      <Badge variant="outline" className="text-[11px]">
-                                        Cobrada
-                                        {order.paymentMethod
-                                          ? ` · ${PAYMENT_LABEL[order.paymentMethod]}`
-                                          : ''}
-                                      </Badge>
-                                    )}
-                                    <span className="text-xs font-semibold text-foreground">
-                                      {order.id}
-                                    </span>
-                                    {order.customerName && (
-                                      <span className="text-xs text-muted-foreground">
-                                        · {order.customerName}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-xs text-muted-foreground flex items-center gap-1">
-                                    <Clock className="size-3" />
-                                    {formatClock(order.createdAt)} · {formatTimeAgo(order.createdAt)}
-                                  </p>
-                                </div>
-
-                                <motion.span
-                                  key={order.status}
-                                  initial={{ scale: 0.84, opacity: 0.55 }}
-                                  animate={{ scale: 1, opacity: 1 }}
-                                  transition={{ type: 'spring', stiffness: 520, damping: 26 }}
-                                  className="inline-flex shrink-0"
-                                >
-                                  <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge>
-                                </motion.span>
-                              </div>
-
-                              <ul className="space-y-2 border-y border-border/80 py-2.5">
-                                {order.items.map((item) => (
-                                  <li key={item.cartKey} className="text-sm flex justify-between gap-3">
-                                    <div className="min-w-0">
-                                      <p className="font-medium text-foreground">
-                                        <span className="font-bold tabular-nums text-primary">
-                                          {item.quantity}x
-                                        </span>{' '}
-                                        {item.name}
-                                      </p>
-                                      {item.options.length > 0 && (
-                                        <p className="text-xs text-muted-foreground">
-                                          {item.options.map((o) => o.optionLabel).join(', ')}
-                                        </p>
-                                      )}
-                                      {item.notes && (
-                                        <p className="text-xs italic text-secondary">
-                                          Nota: "{item.notes}"
-                                        </p>
-                                      )}
-                                    </div>
-                                    <span className="text-xs font-semibold tabular-nums text-muted-foreground shrink-0">
-                                      {isClubRedemption && item.unitPrice * item.quantity === 0
-                                        ? 'Premio · $0'
-                                        : formatARS(item.unitPrice * item.quantity)}
-                                    </span>
-                                  </li>
-                                ))}
-                              </ul>
-
-                              <div className="flex items-center justify-between gap-3">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span
-                                    className={cn(
-                                      'text-base font-bold tabular-nums',
-                                      isClubRedemption ? 'text-accent-foreground' : 'text-foreground'
-                                    )}
-                                  >
-                                    {formatARS(order.total)}
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                  <span className="font-editorial text-base font-bold text-foreground">
+                                    Mesa {order.tableNumber}
                                   </span>
-                                  {isClubRedemption ? (
-                                    <span className="text-xs font-semibold text-accent-foreground/80">
-                                      Premio del Club · Sin cargo
+                                  <span className="text-xs text-muted-foreground tabular-nums">
+                                    · {formatClock(order.createdAt)}
+                                  </span>
+                                  {order.customerName && (
+                                    <span className="text-xs text-muted-foreground truncate max-w-[140px]">
+                                      · {order.customerName}
                                     </span>
-                                  ) : (
-                                    order.pointsEarned != null &&
-                                    order.pointsEarned > 0 && (
-                                      <Badge variant="default" className="text-[11px]">
-                                        +{order.pointsEarned} pts
-                                      </Badge>
-                                    )
+                                  )}
+                                  {isClubRedemption && (
+                                    <Badge
+                                      variant="accent"
+                                      data-testid={`order-club-badge-${order.id}`}
+                                      className="text-[11px] font-semibold"
+                                    >
+                                      <Gift className="size-3" />
+                                      Canje Club
+                                    </Badge>
+                                  )}
+                                  {order.isClosed && (
+                                    <Badge variant="outline" className="text-[11px]">
+                                      Cobrada
+                                      {order.paymentMethod
+                                        ? ` · ${PAYMENT_LABEL[order.paymentMethod]}`
+                                        : ''}
+                                    </Badge>
                                   )}
                                 </div>
 
-                                {statusMeta.next && !order.isClosed ? (
-                                  <motion.div whileTap={{ scale: 0.96 }} transition={TAP_SPRING}>
-                                    <Button
-                                      size="sm"
-                                      data-testid={`order-next-status-${order.id}`}
-                                      variant={
-                                        order.status === 'new' || order.status === 'ready'
-                                          ? 'default'
-                                          : 'secondary'
-                                      }
-                                      onClick={() =>
-                                        void realtimeStore.updateOrderStatus(
-                                          tenant.id,
-                                          order.id,
-                                          statusMeta.next!
-                                        )
-                                      }
-                                    >
-                                      {statusMeta.nextLabel}
-                                    </Button>
-                                  </motion.div>
-                                ) : (
-                                  <motion.span
-                                    data-testid={`order-delivered-meta-${order.id}`}
-                                    initial={{ opacity: 0.5, scale: 0.88 }}
-                                    animate={{ opacity: 1, scale: 1 }}
-                                    transition={TAP_SPRING}
-                                    className="inline-flex items-center gap-1 text-xs font-semibold text-status-free"
-                                  >
-                                    <CheckCircle2 className="size-4" />
-                                    {order.handledByWaiter
-                                      ? `Entregado · ${order.handledByWaiter}`
-                                      : order.isClosed
-                                        ? 'Mesa cerrada'
-                                        : 'Servido en mesa'}
-                                  </motion.span>
-                                )}
+                                <span className="text-sm font-bold tabular-nums text-foreground shrink-0">
+                                  {isClubRedemption ? '$0' : formatARS(order.total)}
+                                </span>
+                              </div>
+
+                              <p className="text-xs text-muted-foreground leading-snug line-clamp-2">
+                                {itemsSummary}
+                              </p>
+
+                              <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
+                                <span
+                                  data-testid={`order-delivered-meta-${order.id}`}
+                                  className="inline-flex items-center gap-1 font-semibold text-status-free"
+                                >
+                                  <CheckCircle2 className="size-3.5 shrink-0" />
+                                  {order.handledByWaiter
+                                    ? `Entregado · ${order.handledByWaiter}`
+                                    : 'Entregado'}
+                                </span>
+                                <span className="text-[11px] text-muted-foreground/80 tabular-nums">
+                                  {order.id}
+                                </span>
                               </div>
                             </motion.div>
                           )
@@ -1483,7 +1656,7 @@ export function AdminDashboardPage() {
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             >
-              <MenuManagerPanel tenant={tenant} items={menuItems} />
+              <MenuManagerPanel tenant={effectiveTenant} items={menuItems} />
             </motion.div>
           )}
 
@@ -1496,7 +1669,7 @@ export function AdminDashboardPage() {
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             >
               <ShiftClosePanel
-                tenant={tenant}
+                tenant={effectiveTenant}
                 orders={state.orders}
                 tables={state.tables}
                 waiters={waiters}
@@ -1513,7 +1686,7 @@ export function AdminDashboardPage() {
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             >
-              <WaitersManagerPanel tenant={tenant} />
+              <WaitersManagerPanel tenant={effectiveTenant} />
             </motion.div>
           )}
 
@@ -1525,7 +1698,7 @@ export function AdminDashboardPage() {
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             >
-              <ClubCrmPanel tenant={tenant} members={state.clubMembers} />
+              <ClubCrmPanel tenant={effectiveTenant} members={state.clubMembers} />
             </motion.div>
           )}
 
@@ -1537,20 +1710,20 @@ export function AdminDashboardPage() {
               exit={{ opacity: 0, y: -6 }}
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             >
-              <AiAnalystPanel tenant={tenant} state={state} />
+              <AiAnalystPanel tenant={effectiveTenant} state={state} />
             </motion.div>
           )}
         </AnimatePresence>
       </main>
 
       <TableQRModal
-        tenant={tenant}
+        tenant={effectiveTenant}
         tableNumber={qrTableNumber}
         onClose={() => setQrTableNumber(null)}
       />
 
       <ChangePasswordModal
-        tenant={tenant}
+        tenant={effectiveTenant}
         open={changePasswordOpen}
         onClose={() => setChangePasswordOpen(false)}
         onPasswordChanged={() => {

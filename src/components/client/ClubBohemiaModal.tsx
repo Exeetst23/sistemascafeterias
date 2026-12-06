@@ -297,19 +297,24 @@ export function ClubBohemiaModal({
   }
 
   const loyalty = tenant.loyaltyConfig
-  const rewards = loyalty.rewards
-  const required = getMaxRewardPoints(tenant)
+  const rewards = Array.isArray(loyalty?.rewards) ? loyalty.rewards : []
+  const sortedRewards = [...rewards].sort((a, b) => a.pointsCost - b.pointsCost)
+  const required = Math.max(1, getMaxRewardPoints(tenant))
   const currentPts = member?.points ?? 0
-  const nextReward = rewards.find((r) => r.pointsCost > currentPts) ?? null
-  const activeGoal = nextReward ? nextReward.pointsCost : required
-  const progressPct = Math.min(100, Math.round((currentPts / Math.max(1, activeGoal)) * 100))
+  const nextReward = sortedRewards.find((r) => r.pointsCost > currentPts) ?? null
+  const hasRewards = sortedRewards.length > 0
+  const activeGoal = Math.max(1, nextReward ? nextReward.pointsCost : required)
+  const progressPct = hasRewards
+    ? Math.min(100, Math.max(0, Math.round((currentPts / activeGoal) * 100)))
+    : Math.min(100, Math.max(0, Math.round((currentPts / required) * 100)))
   const remainingPts = Math.max(0, activeGoal - currentPts)
   const totalStamps = 5
   const filledStamps = Math.min(
     totalStamps,
-    Math.floor((currentPts / Math.max(1, activeGoal)) * totalStamps)
+    Math.max(0, Math.floor((currentPts / activeGoal) * totalStamps))
   )
-  const arsPerPointLabel = formatARS(loyalty.arsPerPoint)
+  const arsPerPointLabel = formatARS(Math.max(1, loyalty?.arsPerPoint ?? 1000))
+  const welcomeBonusPoints = Math.max(0, loyalty?.welcomeBonusPoints ?? 0)
   const couponCode = member?.coupon || tenant.club.welcomeCouponCode
   const viewKey = member ? 'vip' : step
 
@@ -395,7 +400,7 @@ export function ClubBohemiaModal({
                       </p>
                       <p className="text-xs text-foreground leading-relaxed">
                         Activás tus primeros{' '}
-                        <strong>{loyalty.welcomeBonusPoints} puntos de bienvenida</strong>, un cupón
+                        <strong>{welcomeBonusPoints} puntos de bienvenida</strong>, un cupón
                         de <strong>{tenant.club.welcomeCouponBenefit}</strong> y sumás{' '}
                         <strong>1 punto cada {arsPerPointLabel}</strong> en cada pedido.
                       </p>
@@ -482,6 +487,45 @@ export function ClubBohemiaModal({
                         </>
                       )}
                     </Button>
+
+                    {hasRewards && (
+                      <section
+                        data-testid="club-rewards-preview"
+                        aria-label="Premios canjeables del Club"
+                        className="rounded-xl border border-border bg-subtle/40 p-3.5 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-editorial text-sm font-semibold text-foreground">
+                            Premios disponibles
+                          </h3>
+                          <span className="text-[11px] font-medium text-muted-foreground tabular-nums">
+                            1 pt = {arsPerPointLabel}
+                          </span>
+                        </div>
+                        <ul className="space-y-2">
+                          {sortedRewards.map((reward) => (
+                            <li
+                              key={reward.id}
+                              className="flex items-start justify-between gap-2.5 rounded-lg border border-border/70 bg-card px-3 py-2"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="text-xs font-semibold text-foreground leading-snug">
+                                  {reward.title}
+                                </p>
+                                {reward.description && (
+                                  <p className="text-[11px] text-muted-foreground leading-snug">
+                                    {reward.description}
+                                  </p>
+                                )}
+                              </div>
+                              <span className="shrink-0 rounded-full bg-accent-soft text-foreground border border-accent/40 px-2 py-0.5 text-[11px] font-bold tabular-nums">
+                                {reward.pointsCost} pts
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
                   </motion.form>
                 )}
 
@@ -760,9 +804,11 @@ export function ClubBohemiaModal({
                         <div className="space-y-2.5 pt-1 border-t border-white/15">
                           <div className="flex items-center justify-between gap-2 text-xs">
                             <span className="opacity-85 truncate">
-                              {nextReward
-                                ? `Próximo premio (${nextReward.pointsCost} pts)`
-                                : 'Nivel máximo desbloqueado'}
+                              {!hasRewards
+                                ? 'Sumá puntos con cada compra'
+                                : nextReward
+                                  ? `Próximo premio (${nextReward.pointsCost} pts)`
+                                  : 'Nivel máximo desbloqueado'}
                             </span>
                             <span className="font-semibold tabular-nums shrink-0">
                               {currentPts} / {activeGoal} pts
@@ -809,9 +855,11 @@ export function ClubBohemiaModal({
                           </div>
 
                           <p className="text-xs opacity-90">
-                            {remainingPts === 0
-                              ? `¡Alcanzaste los ${required} pts! Podés canjear cualquier premio abajo.`
-                              : `Te faltan ${remainingPts} pts para desbloquear ${nextReward ? nextReward.title : `los ${required} pts`}.`}
+                            {!hasRewards
+                              ? `Sumás 1 pt cada ${arsPerPointLabel} para futuros premios.`
+                              : remainingPts === 0
+                                ? `¡Alcanzaste los ${required} pts! Podés canjear cualquier premio abajo.`
+                                : `Te faltan ${remainingPts} pts para desbloquear ${nextReward ? nextReward.title : `los ${required} pts`}.`}
                           </p>
                         </div>
                       </div>
@@ -857,7 +905,7 @@ export function ClubBohemiaModal({
                     </motion.div>
 
                     {/* Premios canjeables */}
-                    {rewards.length > 0 && (
+                    {hasRewards ? (
                       <motion.section
                         initial={{ opacity: 0, y: 10 }}
                         animate={{ opacity: 1, y: 0 }}
@@ -911,7 +959,7 @@ export function ClubBohemiaModal({
                         </AnimatePresence>
 
                         <div className="space-y-2.5">
-                          {rewards.map((reward) => {
+                          {sortedRewards.map((reward) => {
                             const canRedeem = currentPts >= reward.pointsCost
                             const missingPts = Math.max(0, reward.pointsCost - currentPts)
                             const isRedeeming = redeemingRewardId === reward.id
@@ -930,9 +978,11 @@ export function ClubBohemiaModal({
                                     <p className="text-sm font-semibold text-foreground leading-snug">
                                       {reward.title}
                                     </p>
-                                    <p className="text-xs text-muted-foreground leading-relaxed">
-                                      {reward.description}
-                                    </p>
+                                    {reward.description && (
+                                      <p className="text-xs text-muted-foreground leading-relaxed">
+                                        {reward.description}
+                                      </p>
+                                    )}
                                   </div>
                                   <span
                                     className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold tabular-nums ${
@@ -981,6 +1031,10 @@ export function ClubBohemiaModal({
                           })}
                         </div>
                       </motion.section>
+                    ) : (
+                      <div className="rounded-xl border border-border bg-subtle/40 px-4 py-3 text-center text-xs text-muted-foreground">
+                        Todavía no hay premios publicados. Seguí sumando puntos en cada visita.
+                      </div>
                     )}
 
                     {/* Cerrar sesión discreto */}

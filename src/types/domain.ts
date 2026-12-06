@@ -48,7 +48,46 @@ export interface GeoCoords {
 export interface TenantPublicSettings {
   requireGeofence: boolean
   location: TenantLocation
+  tableCount: number
+  loyaltyConfig: LoyaltyConfig
   updatedAt?: string
+}
+
+export interface TenantSettingsUpdatePayload {
+  requireGeofence?: boolean
+  tableCount?: number
+  loyaltyConfig?: LoyaltyConfig
+}
+
+export interface WaiterUpdatePayload {
+  name?: string
+  pin?: string
+  active?: boolean
+}
+
+export interface ClubCampaignEmailPayload {
+  subject: string
+  message: string
+  memberIds?: string[]
+}
+
+export interface ClubCampaignRecipientResult {
+  memberId: string
+  name: string
+  email: string
+  status: 'sent' | 'failed'
+  error?: string
+}
+
+export interface ClubCampaignEmailResult {
+  ok: boolean
+  sentCount: number
+  failedCount: number
+  skippedCount: number
+  totalEligible: number
+  results?: ClubCampaignRecipientResult[]
+  provider?: 'apps_script' | 'resend' | 'none'
+  error?: string
 }
 
 export interface MenuItemUpsertPayload {

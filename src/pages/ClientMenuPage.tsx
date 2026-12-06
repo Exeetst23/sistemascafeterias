@@ -106,12 +106,15 @@ export function ClientMenuPage() {
   })
   const prefersReducedMotion = useReducedMotion()
 
+  const liveTableCount = state.settings?.tableCount ?? tenant.tableCount
+  const liveLoyaltyConfig = state.settings?.loyaltyConfig ?? tenant.loyaltyConfig
+
   const rawMesa = searchParams.get('mesa') ?? searchParams.get('table')
   const parsedMesa =
     rawMesa !== null && rawMesa.trim() !== '' ? Number(rawMesa) : Number.NaN
   const hasExplicitTable =
-    Number.isInteger(parsedMesa) && parsedMesa >= 1 && parsedMesa <= tenant.tableCount
-  const tableNumber = hasExplicitTable ? parsedMesa : 4
+    Number.isInteger(parsedMesa) && parsedMesa >= 1 && parsedMesa <= liveTableCount
+  const tableNumber = hasExplicitTable ? parsedMesa : Math.min(4, liveTableCount)
   const splashTableNumber = hasExplicitTable ? parsedMesa : null
 
   const [activeCategory, setActiveCategory] = useState<'all' | MenuCategoryId>('all')
@@ -232,9 +235,11 @@ export function ClientMenuPage() {
   const effectiveTenant = useMemo(
     () => ({
       ...tenant,
+      tableCount: liveTableCount,
       menu: liveMenu,
+      loyaltyConfig: liveLoyaltyConfig,
     }),
-    [tenant, liveMenu]
+    [tenant, liveTableCount, liveMenu, liveLoyaltyConfig]
   )
 
   const waiterAiTenant = useMemo(
@@ -1169,8 +1174,8 @@ export function ClientMenuPage() {
                 </h2>
                 <p className="text-xs text-muted-foreground leading-relaxed">
                   {currentMember
-                    ? `Tenés ${currentMember.points} puntos acumulados. Sumás 1 pt cada ${formatARS(tenant.loyaltyConfig.arsPerPoint)} y podés canjear premios directo desde tu tarjeta.`
-                    : `Verificá tu email en 2 pasos, arrancá con ${tenant.loyaltyConfig.welcomeBonusPoints} pts de bienvenida y recibí ${tenant.club.welcomeCouponBenefit}.`}
+                    ? `Tenés ${currentMember.points} puntos acumulados. Sumás 1 pt cada ${formatARS(effectiveTenant.loyaltyConfig.arsPerPoint)} y podés canjear premios directo desde tu tarjeta.`
+                    : `Verificá tu email en 2 pasos, arrancá con ${effectiveTenant.loyaltyConfig.welcomeBonusPoints} pts de bienvenida y recibí ${tenant.club.welcomeCouponBenefit}.`}
                 </p>
               </div>
               <div className="size-11 rounded-full bg-accent-soft text-foreground flex items-center justify-center shrink-0">
@@ -1378,7 +1383,7 @@ export function ClientMenuPage() {
 
       <ClubBohemiaModal
         open={clubOpen}
-        tenant={tenant}
+        tenant={effectiveTenant}
         tableNumber={tableNumber}
         member={currentMember}
         onClose={() => setClubOpen(false)}

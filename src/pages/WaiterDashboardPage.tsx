@@ -349,6 +349,7 @@ export function WaiterDashboardPage() {
   }
 
   const occupiedCount = tablesList.filter((t) => t.status !== 'free').length
+  const liveTableCount = state.settings?.tableCount ?? tenant.tableCount
 
   return (
     <div
@@ -484,7 +485,7 @@ export function WaiterDashboardPage() {
 
           <div className="rounded-2xl border border-border bg-card p-3">
             <p className="font-editorial text-2xl font-bold tabular-nums text-foreground leading-none">
-              {occupiedCount}/{tenant.tableCount}
+              {occupiedCount}/{liveTableCount}
             </p>
             <p className="text-[11px] font-semibold text-muted-foreground mt-1">
               Mesas activas
